@@ -1,0 +1,62 @@
+# yaml-language-server: $schema=../../schemas/export-policy-1.schema.json
+#
+# Preset: low_memory_iphone
+# Use case: older / 4-6 GB iPhones, or host apps that already use a lot of
+# memory (3D scenes, WebGL, large UI). Survival under Jetsam beats latency.
+
+policy_version: 1
+profile: low_memory_iphone
+description: >
+  Smaller weights for the largest module (GPT w8), only one resident bucket
+  function per stage, no prewarming (avoids two buckets being resident during
+  a switch), KV state released after each utterance, and aggressive memory
+  pressure responses.
+backend: coreml
+
+buckets:
+  strategy: fixed
+  # Fewer, coarser buckets: more padding compute, but fewer distinct functions
+  # to load, which matters when only one may stay resident.
+  semantic_prefill: [384, 640]
+  acoustic: [128, 256, 512]
+  encoder: auto
+
+vocoder_window:
+  core_frames: 96          # smaller activations per call than 128
+  halo_frames: auto
+  safety_margin_frames: 5
+
+precision:
+  # Reference (Mac GPU, v2ProPlus GPT): fp16 156.68 MB / 4.00 ms per step vs
+  # w8 79.55 MB / 8.84 ms per step. w8 halves weight memory and costs speed.
+  semantic: w8
+  acoustic: fp16
+  encoder: fp16
+  cfm: fp16
+  vocoder: fp16
+
+quantization:
+  semantic:
+    method: linear
+    granularity: per_channel
+
+compute_units:
+  semantic: cpu_and_gpu
+  acoustic: cpu_and_gpu
+  encoder: cpu_and_gpu
+  cfm: cpu_and_gpu
+  vocoder: all
+
+cfm:
+  steps: 8
+  loop: host
+
+memory:
+  max_resident_buckets: 1
+  prewarm: false
+  retain_kv_state: false   # re-create the KV state per utterance (costs a little latency)
+  scratch_pool_max_mb: 8
+  pressure_response:
+    warning: [evict_idle_buckets, shrink_scratch, release_kv_state]
+    critical: [evict_idle_buckets, shrink_scratch, release_kv_state, release_all_models]
+    background: [evict_idle_buckets, shrink_scratch, release_kv_state, release_all_models]

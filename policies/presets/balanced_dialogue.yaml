@@ -1,0 +1,56 @@
+# yaml-language-server: $schema=../../schemas/export-policy-1.schema.json
+#
+# Preset: balanced_dialogue
+# Use case: visual-novel / companion-app dialogue, one to three sentences per
+# request, modern iPhones (8 GB class). This is the configuration proven on a
+# real device with a gsv-vits v2ProPlus voice (all-fp16, W = 128 + 2 * 16).
+
+policy_version: 1
+profile: balanced_dialogue
+description: >
+  Default trade-off between first-audio latency, bundle size, and memory.
+  Bucket lists cover typical dialogue lengths; the vocoder window keeps 128
+  frames per call (2.56 s of audio at 50 frames/s * 640 hop / 32 kHz).
+backend: coreml
+
+buckets:
+  strategy: fixed
+  # Prefill bucket = reference phonemes + target phonemes + reference codes.
+  semantic_prefill: [256, 384, 512, 640]
+  # gsv-vits bucket key = max(semantic codes, phonemes).
+  acoustic: [96, 128, 192, 256, 384, 512]
+  encoder: auto            # gsv-cfm only; derived from corpus defaults
+
+vocoder_window:
+  core_frames: 128
+  halo_frames: auto        # receptive field (e.g. 11) + margin -> 16
+  safety_margin_frames: 5
+
+precision:
+  semantic: fp16           # reference: 4.00 ms/step on Mac GPU (w8 was slower per step)
+  acoustic: fp16
+  encoder: fp16
+  cfm: fp16
+  vocoder: fp16            # user-approved by blind A/B in the reference project
+
+compute_units:
+  semantic: cpu_and_gpu    # stateful single-token step: avoid ANE dispatch ping-pong
+  acoustic: cpu_and_gpu
+  encoder: cpu_and_gpu
+  cfm: cpu_and_gpu
+  vocoder: all             # static W-frame convolutions: let ANE take most ops
+
+cfm:
+  steps: 8
+  loop: host
+
+memory:
+  max_resident_buckets: 2
+  prewarm: true
+  prewarm_min_available_mb: 400
+  retain_kv_state: true
+  scratch_pool_max_mb: 32
+  pressure_response:
+    warning: [cancel_prewarm, evict_idle_buckets, shrink_scratch]
+    critical: [cancel_prewarm, evict_idle_buckets, shrink_scratch, release_kv_state]
+    background: [cancel_prewarm, evict_idle_buckets, release_kv_state]

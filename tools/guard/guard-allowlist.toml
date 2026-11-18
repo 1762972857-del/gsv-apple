@@ -1,0 +1,16 @@
+# SHA-256 allowlist for verified small non-weight binary assets (e.g., docs diagrams).
+#
+# Rules:
+# - Never allowlist model weights, checkpoints, compiled Apple models, audio,
+#   voice-prompt feature blobs, or language dictionaries.
+# - Entries must pin both the repository-relative POSIX path and full lowercase
+#   SHA-256 digest of the exact file contents.
+
+version = 1
+max_binary_bytes = 262144  # 256 KiB cap for non-allowlisted binary files
+
+# Example:
+# [[allow]]
+# path = "docs/assets/pipeline-overview.png"
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# reason = "Static architecture diagram for documentation"

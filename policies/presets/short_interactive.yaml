@@ -1,0 +1,57 @@
+# yaml-language-server: $schema=../../schemas/export-policy-1.schema.json
+#
+# Preset: short_interactive
+# Use case: assistants, game barks, UI confirmations -- mostly one short
+# sentence, where time-to-first-audio matters more than bundle size.
+
+policy_version: 1
+profile: short_interactive
+description: >
+  Small buckets so short lines pay little padding compute, a smaller vocoder
+  core so the first chunk is ready sooner, and aggressive prewarming. Long
+  inputs still work: the frontend splits text into segments that fit the
+  largest bucket.
+backend: coreml
+
+buckets:
+  strategy: fixed
+  semantic_prefill: [256, 384]
+  acoustic: [64, 96, 128, 192]
+  encoder: auto
+
+vocoder_window:
+  # 64 core frames = 1.28 s of audio per call for a 50 frames/s, 32 kHz voice.
+  # Trade-off: halo overhead ratio rises from 2*16/128 = 25% to 2*16/64 = 50%,
+  # i.e. more total vocoder compute in exchange for earlier first audio.
+  core_frames: 64
+  halo_frames: auto
+  safety_margin_frames: 5
+
+precision:
+  semantic: fp16
+  acoustic: fp16
+  encoder: fp16
+  cfm: fp16
+  vocoder: fp16
+
+compute_units:
+  semantic: cpu_and_gpu
+  acoustic: cpu_and_gpu
+  encoder: cpu_and_gpu
+  cfm: cpu_and_gpu
+  vocoder: all
+
+cfm:
+  steps: 4                 # fewer ODE steps: faster first chunk, verify by ear
+  loop: host
+
+memory:
+  max_resident_buckets: 2  # few, small buckets -> both usually stay resident
+  prewarm: true
+  prewarm_min_available_mb: 300
+  retain_kv_state: true
+  scratch_pool_max_mb: 16
+  pressure_response:
+    warning: [cancel_prewarm, evict_idle_buckets]
+    critical: [cancel_prewarm, evict_idle_buckets, shrink_scratch, release_kv_state]
+    background: [cancel_prewarm, evict_idle_buckets]

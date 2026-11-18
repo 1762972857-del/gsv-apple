@@ -1,0 +1,748 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gsv-apple.dev/schemas/voicebundle-1.schema.json",
+  "title": "gsv-apple VoiceBundle v1 manifest (bundle_manifest.json)",
+  "description": "The single contract between the Mac export factory and the GSVKit runtime. Structural rules live here; cross-field rules (halo >= receptive field, window.frames == core + 2*halo, bucket templates resolving to existing functions, resolved_policy consistency) are enforced by the gsv_apple.core semantic validator and the Swift manifest decoder. Keys starting with 'x-' are reserved for experimental extensions and are ignored by the runtime.",
+  "type": "object",
+  "required": [
+    "schema",
+    "requires_runtime",
+    "bundle_id",
+    "family",
+    "audio",
+    "frontend",
+    "backend",
+    "artifacts",
+    "pipeline",
+    "voices",
+    "memory_policy",
+    "resolved_policy",
+    "quality_gate",
+    "provenance"
+  ],
+  "properties": {
+    "schema": {
+      "description": "Contract identifier and version. Runtimes reject unknown major versions and warn on unknown minor-version fields.",
+      "type": "string",
+      "pattern": "^gsv-voicebundle/1\\.[0-9]+$"
+    },
+    "requires_runtime": {
+      "description": "Minimum GSVKit runtime version (semver major.minor[.patch]) that contains the family, backend, and frontend targets this bundle needs.",
+      "$ref": "#/$defs/semver"
+    },
+    "bundle_id": {
+      "description": "Stable slug identifying this voice bundle. Not a path.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "display_name": {
+      "type": "string",
+      "maxLength": 128
+    },
+    "family": { "$ref": "#/$defs/family" },
+    "audio": { "$ref": "#/$defs/audio" },
+    "frontend": { "$ref": "#/$defs/frontend" },
+    "backend": { "$ref": "#/$defs/backend" },
+    "artifacts": {
+      "description": "Logical artifact name -> compiled model description. Logical names are referenced by pipeline stages.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/artifact" }
+    },
+    "pipeline": {
+      "description": "Typed, family-specific stage configuration. Interpreted by the Swift family target selected by family.id; there is no generic execution-plan VM.",
+      "type": "object"
+    },
+    "voices": { "$ref": "#/$defs/voices" },
+    "memory_policy": { "$ref": "#/$defs/memoryPolicy" },
+    "resolved_policy": { "$ref": "#/$defs/resolvedPolicy" },
+    "quality_gate": { "$ref": "#/$defs/qualityGate" },
+    "provenance": { "$ref": "#/$defs/provenance" }
+  },
+  "patternProperties": {
+    "^x-": {}
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": { "family": { "properties": { "id": { "const": "gsv-vits" } } } }
+      },
+      "then": {
+        "properties": { "pipeline": { "$ref": "#/$defs/vitsPipeline" } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "family": { "properties": { "id": { "const": "gsv-cfm" } } } }
+      },
+      "then": {
+        "properties": { "pipeline": { "$ref": "#/$defs/cfmPipeline" } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "backend": { "properties": { "id": { "const": "coreml" } } } }
+      },
+      "then": {
+        "properties": {
+          "artifacts": {
+            "additionalProperties": {
+              "properties": { "format": { "enum": ["mlmodelc", "mlpackage"] } }
+            }
+          },
+          "backend": {
+            "properties": {
+              "min_os": {
+                "properties": {
+                  "iOS": { "pattern": "^(1[89]|[2-9][0-9])\\.[0-9]+(\\.[0-9]+)?$" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "backend": { "properties": { "id": { "const": "coreai" } } } }
+      },
+      "then": {
+        "properties": {
+          "artifacts": {
+            "additionalProperties": {
+              "properties": { "format": { "enum": ["aimodel", "aimodelc"] } }
+            }
+          },
+          "backend": {
+            "properties": {
+              "min_os": {
+                "properties": {
+                  "iOS": { "pattern": "^(2[7-9]|[3-9][0-9])\\.[0-9]+(\\.[0-9]+)?$" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,47}$"
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+(\\.[0-9]+)?$"
+    },
+    "osVersion": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+(\\.[0-9]+)?$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "relpath": {
+      "description": "Bundle-relative POSIX path. Absolute paths, home-relative paths, backslashes, and '..' segments are forbidden so manifests never leak host paths.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^(?!/)(?!~)(?!.*\\.\\.)[A-Za-z0-9._/-]+$"
+    },
+    "functionTemplate": {
+      "description": "Physical function name, optionally containing the placeholder {B} for the bucket capacity, e.g. 'prefill_{B}'.",
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\{B\\}[A-Za-z0-9_]*)?$"
+    },
+    "bucketList": {
+      "description": "Static capacities in strictly ascending order. Ascending order is checked by the semantic validator.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": { "type": "integer", "minimum": 1, "maximum": 65536 }
+    },
+    "precision": {
+      "description": "Weight precision of one artifact. 'mixed' requires artifact.quantization to describe the per-op recipe.",
+      "enum": ["fp32", "fp16", "w8", "w4", "mixed"]
+    },
+    "computeUnits": {
+      "description": "Backend-neutral compute preference. coreml maps to MLComputeUnits; coreai maps to --preferred-compute (gpu / neural-engine / none).",
+      "enum": ["cpu_only", "cpu_and_gpu", "cpu_and_neural_engine", "all"]
+    },
+    "family": {
+      "type": "object",
+      "required": ["id", "variant", "config_version"],
+      "properties": {
+        "id": {
+          "description": "Architecture family, not an upstream version number.",
+          "enum": ["gsv-vits", "gsv-cfm"]
+        },
+        "variant": { "type": "string" },
+        "config_version": {
+          "description": "Version of the family-specific pipeline schema.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "id": { "const": "gsv-vits" } } },
+          "then": { "properties": { "variant": { "enum": ["v1", "v2", "v2Pro", "v2ProPlus"] } } }
+        },
+        {
+          "if": { "properties": { "id": { "const": "gsv-cfm" } } },
+          "then": {
+            "properties": {
+              "variant": {
+                "description": "Only variants verified against real checkpoints are listed. Future upstream versions are added by a minor schema bump.",
+                "enum": ["v3", "v4"]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "audio": {
+      "type": "object",
+      "required": ["sample_rate", "channels", "sample_format"],
+      "properties": {
+        "sample_rate": {
+          "description": "Output PCM sample rate in Hz, read by the stream player. Never hardcoded in GSVKit base code.",
+          "type": "integer",
+          "minimum": 8000,
+          "maximum": 96000
+        },
+        "channels": { "const": 1 },
+        "sample_format": { "const": "float32" }
+      },
+      "additionalProperties": false
+    },
+    "frontend": {
+      "type": "object",
+      "required": ["id", "symbol_set"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z]{2,3}-[a-z0-9-]+$"
+        },
+        "symbol_set": {
+          "description": "Phoneme-ID table the model was trained with. The runtime refuses to load when the frontend produces a different set.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9.-]*$"
+        },
+        "assets": {
+          "description": "Optional frontend resources shipped inside the bundle. Hosts may instead provide them separately.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/fileRef" }
+        },
+        "artifacts": {
+          "description": "Logical artifact names (keys of top-level 'artifacts') owned by the frontend, e.g. a text encoder for languages that need one.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "fileRef": {
+      "type": "object",
+      "required": ["path", "sha256", "bytes"],
+      "properties": {
+        "path": { "$ref": "#/$defs/relpath" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "bytes": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "backend": {
+      "type": "object",
+      "required": ["id", "min_os"],
+      "properties": {
+        "id": { "enum": ["coreml", "coreai"] },
+        "min_os": {
+          "type": "object",
+          "minProperties": 1,
+          "properties": {
+            "iOS": { "$ref": "#/$defs/osVersion" },
+            "macOS": { "$ref": "#/$defs/osVersion" }
+          },
+          "additionalProperties": false
+        },
+        "required_capabilities": {
+          "description": "Backend capabilities the family pipeline relies on. The runtime checks them against the loaded backend before any model is loaded.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": ["stateful_kv", "multifunction", "output_backings", "zero_copy_outputs"]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "artifact": {
+      "type": "object",
+      "required": ["path", "format", "sha256", "bytes", "precision", "compute_units"],
+      "properties": {
+        "path": { "$ref": "#/$defs/relpath" },
+        "format": {
+          "description": "mlmodelc / mlpackage for coreml (mlpackage triggers a one-time on-device compile and is discouraged for release); aimodel (portable, specialized and cached on first load) / aimodelc (pre-specialized per chip) for coreai.",
+          "enum": ["mlmodelc", "mlpackage", "aimodel", "aimodelc"]
+        },
+        "sha256": {
+          "description": "Digest of the artifact; for directory formats, the digest of a sorted (relative path, file digest) listing.",
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "precision": { "$ref": "#/$defs/precision" },
+        "quantization": {
+          "type": "object",
+          "properties": {
+            "method": { "enum": ["linear", "palettize"] },
+            "nbits": { "enum": [2, 3, 4, 6, 8] },
+            "granularity": { "enum": ["per_tensor", "per_channel", "per_block"] },
+            "block_size": { "type": "integer", "minimum": 1 },
+            "fp32_ops": {
+              "description": "Op-type names kept in fp32 inside a mixed-precision artifact.",
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          },
+          "additionalProperties": false
+        },
+        "compute_units": { "$ref": "#/$defs/computeUnits" },
+        "functions": {
+          "description": "Physical function names contained in a multifunction artifact (e.g. prefill_256, step). Omit for single-function artifacts.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          }
+        },
+        "state": {
+          "description": "Stateful KV cache declared by the artifact (MLState on coreml, mutable NDArray state on coreai).",
+          "type": "object",
+          "required": ["kv_capacity", "dtype", "bytes"],
+          "properties": {
+            "kv_capacity": { "type": "integer", "minimum": 1 },
+            "dtype": { "enum": ["fp16", "fp32"] },
+            "bytes": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "specialization": {
+          "description": "Only for pre-specialized formats (aimodelc).",
+          "type": "object",
+          "properties": {
+            "architecture": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+$" },
+            "preferred_compute": { "enum": ["gpu", "neural-engine", "none"] }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "semanticStage": {
+      "description": "Autoregressive GPT stage shared by all current families: bucketed prefill + stateful single-token step.",
+      "type": "object",
+      "required": ["artifact", "prefill_buckets", "functions", "eos_token", "max_new_tokens", "sampler_defaults"],
+      "properties": {
+        "artifact": { "$ref": "#/$defs/identifier" },
+        "prefill_buckets": { "$ref": "#/$defs/bucketList" },
+        "functions": {
+          "type": "object",
+          "required": ["prefill", "step"],
+          "properties": {
+            "prefill": { "$ref": "#/$defs/functionTemplate" },
+            "step": { "$ref": "#/$defs/functionTemplate" }
+          },
+          "additionalProperties": false
+        },
+        "vocab_size": { "type": "integer", "minimum": 2 },
+        "eos_token": { "type": "integer", "minimum": 0 },
+        "max_new_tokens": { "type": "integer", "minimum": 1 },
+        "sampler_defaults": {
+          "type": "object",
+          "required": ["top_k", "top_p", "temperature"],
+          "properties": {
+            "top_k": { "type": "integer", "minimum": 1 },
+            "top_p": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            "temperature": { "type": "number", "exclusiveMinimum": 0 },
+            "repetition_penalty": { "type": "number", "minimum": 1 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "vocoderStage": {
+      "description": "Fixed-window masked vocoder. Each call consumes window.frames frames and keeps the central window.core frames (window.core * hop_samples samples).",
+      "type": "object",
+      "required": ["artifact", "hop_samples", "receptive_field_frames", "window"],
+      "properties": {
+        "artifact": { "$ref": "#/$defs/identifier" },
+        "function": { "$ref": "#/$defs/functionTemplate" },
+        "input": {
+          "description": "What the vocoder consumes: VITS latent frames or mel frames.",
+          "enum": ["latent", "mel"]
+        },
+        "hop_samples": {
+          "description": "Output samples produced per input frame (product of upsample rates).",
+          "type": "integer",
+          "minimum": 1
+        },
+        "receptive_field_frames": {
+          "description": "One-sided receptive field computed by the family plugin from kernel sizes and dilations.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "window": {
+          "type": "object",
+          "required": ["frames", "core", "halo"],
+          "properties": {
+            "frames": { "type": "integer", "minimum": 1 },
+            "core": { "type": "integer", "minimum": 1 },
+            "halo": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "vitsPipeline": {
+      "type": "object",
+      "required": ["semantic", "acoustic", "vocoder"],
+      "properties": {
+        "semantic": { "$ref": "#/$defs/semanticStage" },
+        "acoustic": {
+          "description": "VITS prior + flow over static buckets; the whole segment is computed at once inside one bucket.",
+          "type": "object",
+          "required": ["artifact", "buckets", "functions", "bucket_key", "latent_frames_per_code"],
+          "properties": {
+            "artifact": { "$ref": "#/$defs/identifier" },
+            "buckets": { "$ref": "#/$defs/bucketList" },
+            "functions": {
+              "type": "object",
+              "required": ["prior", "flow"],
+              "properties": {
+                "prior": { "$ref": "#/$defs/functionTemplate" },
+                "flow": { "$ref": "#/$defs/functionTemplate" }
+              },
+              "additionalProperties": false
+            },
+            "bucket_key": {
+              "description": "How the family computes the bucket key from a segment.",
+              "const": "max_codes_phones"
+            },
+            "latent_frames_per_code": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
+        "vocoder": { "$ref": "#/$defs/vocoderStage" }
+      },
+      "additionalProperties": false
+    },
+    "cfmPipeline": {
+      "type": "object",
+      "required": ["semantic", "encoder", "cfm", "vocoder"],
+      "properties": {
+        "semantic": { "$ref": "#/$defs/semanticStage" },
+        "encoder": {
+          "description": "Maps semantic codes + phonemes + voice prompt to mel-rate conditioning features.",
+          "type": "object",
+          "required": ["artifact", "buckets", "function", "bucket_key", "mel_frames_per_code"],
+          "properties": {
+            "artifact": { "$ref": "#/$defs/identifier" },
+            "buckets": { "$ref": "#/$defs/bucketList" },
+            "function": { "$ref": "#/$defs/functionTemplate" },
+            "bucket_key": { "const": "mel_frames" },
+            "mel_frames_per_code": { "type": "number", "exclusiveMinimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "cfm": {
+          "description": "Conditional flow matching ODE solved chunk by chunk with reference-mel outpainting.",
+          "type": "object",
+          "required": ["artifact", "function", "solver", "loop", "steps", "chunk_frames", "overlap_frames", "prompt_frames", "mel_bins"],
+          "properties": {
+            "artifact": { "$ref": "#/$defs/identifier" },
+            "function": { "$ref": "#/$defs/functionTemplate" },
+            "solver": { "enum": ["euler", "midpoint", "heun"] },
+            "loop": {
+              "description": "host: one model call per ODE step (runtime-tunable steps, per-step cancellation). unrolled: steps baked into the graph (min == max == default).",
+              "enum": ["host", "unrolled"]
+            },
+            "steps": {
+              "type": "object",
+              "required": ["default", "min", "max"],
+              "properties": {
+                "default": { "type": "integer", "minimum": 1 },
+                "min": { "type": "integer", "minimum": 1 },
+                "max": { "type": "integer", "minimum": 1 }
+              },
+              "additionalProperties": false
+            },
+            "chunk_frames": { "type": "integer", "minimum": 1 },
+            "overlap_frames": { "type": "integer", "minimum": 0 },
+            "prompt_frames": { "type": "integer", "minimum": 0 },
+            "mel_bins": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
+        "vocoder": { "$ref": "#/$defs/vocoderStage" }
+      },
+      "additionalProperties": false
+    },
+    "tensorSpec": {
+      "description": "Symbolic tensor declaration, e.g. 'int32[1,T]' or 'float32[1,1024,1]'. Upper-case letters are dynamic dimensions.",
+      "type": "string",
+      "pattern": "^(int32|int64|float16|float32)\\[([0-9]+|[A-Z][A-Za-z0-9]*)(,([0-9]+|[A-Z][A-Za-z0-9]*))*\\]$"
+    },
+    "voicePrompt": {
+      "description": "One precomputed reference voice prompt: a little-endian binary file holding several tensors at declared offsets. Pure acoustic reference, no expression semantics.",
+      "type": "object",
+      "required": ["path", "sha256", "bytes", "tensors"],
+      "properties": {
+        "path": { "$ref": "#/$defs/relpath" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "language": { "type": "string", "pattern": "^[a-z]{2,3}$" },
+        "tensors": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": {
+            "type": "object",
+            "required": ["dtype", "shape", "offset", "byte_length"],
+            "properties": {
+              "dtype": { "enum": ["int32", "int64", "float16", "float32"] },
+              "shape": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "integer", "minimum": 0 }
+              },
+              "offset": { "type": "integer", "minimum": 0 },
+              "byte_length": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "voices": {
+      "description": "Precomputed reference voice prompts. Names are free-form strings chosen by the bundle author.",
+      "type": "object",
+      "required": ["default_voice", "tensor_schema", "prompts"],
+      "properties": {
+        "default_voice": { "$ref": "#/$defs/identifier" },
+        "tensor_schema": {
+          "description": "Tensors every prompt must contain, as required by the family (e.g. ge / ge_text for gsv-vits, plus ref_mel for gsv-cfm).",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/tensorSpec" }
+        },
+        "prompts": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/voicePrompt" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "pressureAction": {
+      "enum": ["evict_idle_buckets", "shrink_scratch", "release_kv_state", "cancel_prewarm", "release_all_models"]
+    },
+    "memoryPolicy": {
+      "description": "Runtime defaults for MemoryBudgetManager. Hosts may tighten (never loosen) these values at runtime.",
+      "type": "object",
+      "required": ["max_resident_buckets", "prewarm", "kv_state", "pressure_response"],
+      "properties": {
+        "max_resident_buckets": {
+          "description": "LRU capacity of loaded bucket functions per bucketed stage. The bucket currently executing is pinned and never evicted.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "prewarm": {
+          "type": "object",
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "strategy": {
+              "description": "predicted_bucket: while the frontend / GPT runs, load the bucket predicted from phoneme count on a background queue.",
+              "enum": ["predicted_bucket", "none"]
+            },
+            "min_available_mb": {
+              "description": "Skip prewarming when os_proc_available_memory() is below this value.",
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "kv_state": {
+          "type": "object",
+          "required": ["retain_between_utterances"],
+          "properties": {
+            "retain_between_utterances": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        },
+        "scratch_pool_max_mb": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pressure_response": {
+          "description": "Ordered actions executed at the next safe point after a memory-pressure event.",
+          "type": "object",
+          "required": ["warning", "critical"],
+          "properties": {
+            "warning": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/pressureAction" }
+            },
+            "critical": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/pressureAction" }
+            },
+            "background": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/pressureAction" }
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "resolvedPolicy": {
+      "description": "Audit record of the ExportPolicy after every 'auto' was resolved. The runtime reads pipeline / artifacts / memory_policy, never this block; the semantic validator checks they agree.",
+      "type": "object",
+      "required": ["policy_version", "profile", "policy_sha256", "buckets", "vocoder_window", "precision", "compute_units"],
+      "properties": {
+        "policy_version": { "const": 1 },
+        "profile": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+        "policy_sha256": { "$ref": "#/$defs/sha256" },
+        "buckets": {
+          "type": "object",
+          "required": ["strategy"],
+          "properties": {
+            "strategy": { "enum": ["fixed", "from_corpus"] },
+            "coverage": { "enum": ["p50", "p90", "p95", "p99", "max"] },
+            "semantic_prefill": { "$ref": "#/$defs/bucketList" },
+            "acoustic": { "$ref": "#/$defs/bucketList" },
+            "encoder": { "$ref": "#/$defs/bucketList" },
+            "corpus_stats": {
+              "description": "Length quantiles and expected padding waste. Statistics only, never the corpus text.",
+              "type": "object",
+              "properties": {
+                "lines": { "type": "integer", "minimum": 0 },
+                "p50": { "type": "number", "minimum": 0 },
+                "p95": { "type": "number", "minimum": 0 },
+                "p99": { "type": "number", "minimum": 0 },
+                "expected_padding_waste": { "type": "number", "minimum": 0, "maximum": 1 }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        "vocoder_window": {
+          "type": "object",
+          "required": ["core_frames", "halo_frames", "safety_margin_frames"],
+          "properties": {
+            "core_frames": { "type": "integer", "minimum": 1 },
+            "halo_frames": { "type": "integer", "minimum": 0 },
+            "safety_margin_frames": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "precision": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/precision" }
+        },
+        "compute_units": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/computeUnits" }
+        },
+        "cfm": {
+          "type": "object",
+          "properties": {
+            "steps": { "type": "integer", "minimum": 1 },
+            "loop": { "enum": ["host", "unrolled"] }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "qualityGate": {
+      "description": "Two rulers. numeric = fixed-input parity vs PyTorch; ear_review = the user's blind listening decision. ear_review stays 'pending' until the user approves.",
+      "type": "object",
+      "required": ["numeric", "ear_review"],
+      "properties": {
+        "numeric": {
+          "type": "object",
+          "required": ["status"],
+          "properties": {
+            "status": { "enum": ["pass", "fail", "not_run"] },
+            "metrics_file": { "$ref": "#/$defs/relpath" },
+            "summary": {
+              "type": "object",
+              "additionalProperties": { "type": "number" }
+            }
+          },
+          "additionalProperties": false
+        },
+        "ear_review": { "enum": ["pending", "approved", "rejected"] },
+        "reviewed_at": { "type": "string", "format": "date-time" }
+      },
+      "additionalProperties": false
+    },
+    "provenance": {
+      "description": "Reproducibility record. Hashes and versions only: no path, user name, or host name fields exist by design.",
+      "type": "object",
+      "required": ["tool_version", "created_at", "source_sha256"],
+      "properties": {
+        "tool_version": {
+          "type": "string",
+          "pattern": "^gsv-apple [0-9]+\\.[0-9]+\\.[0-9]+([.-][A-Za-z0-9.]+)?$"
+        },
+        "created_at": { "type": "string", "format": "date-time" },
+        "upstream_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,40}$"
+        },
+        "converter_versions": {
+          "description": "e.g. {\"torch\": \"2.5.1\", \"coremltools\": \"9.0\"}.",
+          "type": "object",
+          "propertyNames": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+$" },
+          "additionalProperties": { "type": "string", "pattern": "^[A-Za-z0-9_.+-]+$" }
+        },
+        "source_sha256": {
+          "description": "Digests of the source checkpoints (e.g. gpt, sovits).",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/identifier" },
+          "additionalProperties": { "$ref": "#/$defs/sha256" }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

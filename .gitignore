@@ -1,0 +1,200 @@
+# =============================================================================
+# gsv-apple  --  Layer 1 of the Zero-Weight Firewall (see AGENTS.md, section 5)
+#
+# Policy: this repository contains SOURCE CODE, SCHEMAS, and DOCS only.
+# Model weights, compiled models, audio, reference features, dictionaries,
+# character / scene assets, and build caches must NEVER be committed.
+#
+# NOTE: .gitignore is a convenience, not a guarantee. `git add -f` bypasses it.
+# Layers 2-5 (pre-commit scanner, CI scanner, exporter output-path refusal,
+# synthetic-only tests) exist precisely because this file can be bypassed.
+# Never add `!` re-include rules that un-ignore a weight, model, audio,
+# feature, dictionary, or character-asset pattern below. If a small binary is
+# genuinely required (e.g. a docs diagram), register it by sha256 in
+# tools/guard/guard-allowlist.toml so the Layer 2/3 scanners can verify it.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1. PyTorch / training checkpoints and generic tensor containers
+# -----------------------------------------------------------------------------
+*.ckpt
+*.pth
+*.pt
+*.pt2
+*.bin
+*.safetensors
+*.onnx
+*.ort
+*.tflite
+*.gguf
+*.ggml
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.joblib
+*.npy
+*.npz
+*.mat
+*.params
+*.weights
+*.index
+*.data-*
+*.msgpack
+
+# -----------------------------------------------------------------------------
+# 2. Apple model formats (Core ML and Core AI), source and compiled
+# -----------------------------------------------------------------------------
+*.mlmodel
+*.mlpackage/
+*.mlpackage
+*.mlmodelc/
+*.mlmodelc
+*.mlarchive
+*.aimodel/
+*.aimodel
+*.aimodelc/
+*.aimodelc
+*.espresso.*
+*.mil
+coremldata.bin
+weight.bin
+
+# -----------------------------------------------------------------------------
+# 3. Exported voice bundles and any local model staging areas
+#    (real bundles live OUTSIDE the repo; the exporter refuses in-repo outputs)
+# -----------------------------------------------------------------------------
+*.voicebundle/
+*.gsvbundle/
+#    Directory names are matched anywhere in the tree. Source code must not use
+#    these names for packages or folders (use e.g. `model_io/`, `conditioning/`).
+bundles/
+VoiceBundle/
+exports/
+weights/
+checkpoints/
+pretrained_models/
+pretrained/
+reference_audio/
+reference_packs/
+
+# -----------------------------------------------------------------------------
+# 4. Audio (reference clips, generated speech, listening tests)
+# -----------------------------------------------------------------------------
+*.wav
+*.wave
+*.flac
+*.mp3
+*.m4a
+*.aac
+*.aif
+*.aiff
+*.caf
+*.ogg
+*.opus
+*.webm
+*.pcm
+*.raw
+
+# -----------------------------------------------------------------------------
+# 5. Language-frontend dictionaries and prebuilt native frameworks
+#    (fetched or built locally by scripts with sha256 verification)
+# -----------------------------------------------------------------------------
+*.dic
+*.dict
+user.dict
+userdict.csv
+*userdic*.csv
+open_jtalk_dic*/
+naist-jdic*/
+mecab-*/
+*.xcframework/
+*.xcframework
+*.framework/
+*.a
+*.dylib
+*.so
+
+# -----------------------------------------------------------------------------
+# 6. Third-party character / scene asset formats (generic asset hygiene;
+#    avatar rendering is out of scope for this repository)
+# -----------------------------------------------------------------------------
+*.moc
+*.moc3
+*.model3.json
+*.motion3.json
+*.exp3.json
+*.physics3.json
+*.pose3.json
+*.cdi3.json
+*.userdata3.json
+*.can3
+*.cmo3
+characters/
+
+# -----------------------------------------------------------------------------
+# 7. Run outputs, validation artifacts, traces
+# -----------------------------------------------------------------------------
+outputs/
+runs/
+listening/
+*.trace/
+*.trace
+*.log
+
+# -----------------------------------------------------------------------------
+# 8. Python environments and caches
+# -----------------------------------------------------------------------------
+.venv/
+venv/
+.env
+.env.*
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+.cache/
+
+# -----------------------------------------------------------------------------
+# 9. Swift / Xcode build products and user state
+# -----------------------------------------------------------------------------
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+**/xcuserdata/
+*.xcarchive
+*.ipa
+*.dSYM/
+*.dSYM
+Package.resolved.bak
+
+# -----------------------------------------------------------------------------
+# 10. Web Studio front-end dependencies and builds
+# -----------------------------------------------------------------------------
+node_modules/
+.vite/
+.next/
+.turbo/
+
+# -----------------------------------------------------------------------------
+# 11. OS and editor noise
+# -----------------------------------------------------------------------------
+.DS_Store
+._*
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/*
+!.vscode/settings.example.json

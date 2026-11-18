@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gsv-apple.dev/schemas/export-policy-1.schema.json",
+  "title": "gsv-apple ExportPolicy v1 (policies/presets/*.yaml and user policy files)",
+  "description": "Declarative export and runtime tuning shared by the CLI, the WebUI Studio, and the agent SKILL.md. 'auto' values are resolved by the base planners and recorded in bundle_manifest.json under resolved_policy, pipeline, artifacts, and memory_policy. Keys are artifact / stage names (semantic, acoustic, encoder, cfm, vocoder); a family ignores stages it does not have.",
+  "type": "object",
+  "required": ["policy_version", "profile", "backend", "buckets", "vocoder_window", "precision", "compute_units", "memory"],
+  "properties": {
+    "policy_version": { "const": 1 },
+    "profile": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]+$"
+    },
+    "description": { "type": "string" },
+    "backend": {
+      "description": "coreml for iOS 18+; coreai for iOS 27+ (experimental).",
+      "enum": ["coreml", "coreai"]
+    },
+    "coreai_distribution": {
+      "description": "Only for backend coreai. aimodel: portable, specialized on first device load and cached. aimodelc: pre-specialized per chip for the fastest cold start.",
+      "enum": ["aimodel", "aimodelc"]
+    },
+    "buckets": {
+      "type": "object",
+      "required": ["strategy"],
+      "properties": {
+        "strategy": {
+          "description": "fixed: use the lists below verbatim. from_corpus: derive lists from a user corpus (statistics only are recorded).",
+          "enum": ["fixed", "from_corpus"]
+        },
+        "coverage": {
+          "description": "Length quantile the largest bucket must cover when strategy is from_corpus.",
+          "enum": ["p50", "p90", "p95", "p99", "max"]
+        },
+        "max_buckets_per_stage": {
+          "description": "Upper bound on bucket count per stage; more buckets = less padding compute but more functions to load and cache.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "semantic_prefill": { "$ref": "#/$defs/bucketsOrAuto" },
+        "acoustic": { "$ref": "#/$defs/bucketsOrAuto" },
+        "encoder": { "$ref": "#/$defs/bucketsOrAuto" }
+      },
+      "additionalProperties": false
+    },
+    "vocoder_window": {
+      "type": "object",
+      "required": ["core_frames", "halo_frames"],
+      "properties": {
+        "core_frames": {
+          "description": "Frames kept per vocoder call. Smaller = earlier first audio but a larger halo overhead ratio (2*halo/core).",
+          "type": "integer",
+          "minimum": 1
+        },
+        "halo_frames": {
+          "description": "'auto' = receptive_field_frames + safety_margin_frames. An explicit value below the receptive field is rejected.",
+          "oneOf": [
+            { "const": "auto" },
+            { "type": "integer", "minimum": 0 }
+          ]
+        },
+        "safety_margin_frames": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "precision": {
+      "description": "Per-stage weight precision. 'mixed' keeps the listed op types in fp32 (e.g. a vocoder high-frequency guard).",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/stageName" },
+      "additionalProperties": { "enum": ["fp32", "fp16", "w8", "w4", "mixed"] }
+    },
+    "quantization": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/stageName" },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "method": { "enum": ["linear", "palettize"] },
+          "granularity": { "enum": ["per_tensor", "per_channel", "per_block"] },
+          "block_size": { "type": "integer", "minimum": 1 },
+          "fp32_ops": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "compute_units": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/stageName" },
+      "additionalProperties": { "enum": ["cpu_only", "cpu_and_gpu", "cpu_and_neural_engine", "all"] }
+    },
+    "cfm": {
+      "description": "Read only by the gsv-cfm family.",
+      "type": "object",
+      "properties": {
+        "steps": { "type": "integer", "minimum": 1 },
+        "loop": { "enum": ["host", "unrolled"] }
+      },
+      "additionalProperties": false
+    },
+    "memory": {
+      "type": "object",
+      "required": ["max_resident_buckets", "prewarm", "retain_kv_state", "pressure_response"],
+      "properties": {
+        "max_resident_buckets": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "prewarm": { "type": "boolean" },
+        "prewarm_min_available_mb": { "type": "integer", "minimum": 0 },
+        "retain_kv_state": { "type": "boolean" },
+        "scratch_pool_max_mb": { "type": "integer", "minimum": 1 },
+        "pressure_response": {
+          "type": "object",
+          "required": ["warning", "critical"],
+          "properties": {
+            "warning": { "$ref": "#/$defs/pressureActions" },
+            "critical": { "$ref": "#/$defs/pressureActions" },
+            "background": { "$ref": "#/$defs/pressureActions" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "stageName": {
+      "enum": ["semantic", "acoustic", "encoder", "cfm", "vocoder"]
+    },
+    "bucketsOrAuto": {
+      "oneOf": [
+        { "const": "auto" },
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1, "maximum": 65536 }
+        }
+      ]
+    },
+    "pressureActions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": ["evict_idle_buckets", "shrink_scratch", "release_kv_state", "cancel_prewarm", "release_all_models"]
+      }
+    }
+  }
+}
