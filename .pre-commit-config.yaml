@@ -1,0 +1,12 @@
+fail_fast: true
+
+repos:
+  - repo: local
+    hooks:
+      - id: gsv-zero-weight-guard
+        name: gsv-apple zero-weight and zero-host-path guard
+        entry: python3 tools/guard/scan.py --staged
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]

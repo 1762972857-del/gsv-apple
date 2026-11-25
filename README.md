@@ -3,7 +3,7 @@
 把你自己训练的 **GPT-SoVITS** 声音移植到 **Apple 芯片（Mac / iPhone）上离线运行**的开源工具链和 Swift 运行时 SDK。设计目标是**极致的执行效率**：低首包延迟、低内存、在 iPhone 内存压力下不被系统杀掉。
 
 > [!NOTE]
-> 当前状态：**M0 合同阶段**。仓库里已有架构文档、规则、装箱单 schema 和导出策略预设，还没有实现代码。
+> 当前状态：**M0 合同与 M2 基线已实现**。仓库已落地装箱单与策略 schema、导出策略预设、零权重守卫与 CI、Python 核心导出基线（`gsv_apple.core`）、Swift 运行时/音频基线（`GSVRuntime` / `GSVAudio`，含 [ADR-0001](docs/adr/0001-gsvaudio-host-session-and-pcm-stream.md)）以及 MIT 许可与第三方声明；M1/M3 插件与真实权重验收持续推进中。
 
 ## 组成
 
@@ -41,4 +41,4 @@ GSVKit 只负责"把文字变成声音并播放出来"。宿主 App 可以通过
 
 ## 许可证
 
-计划采用 MIT。第三方组件（OpenJTalk、naist-jdic、MeCab 等）的许可声明将写入 `NOTICE`。
+本项目采用 MIT 许可证，详见 [LICENSE](LICENSE)。第三方组件（OpenJTalk、naist-jdic、MeCab、hts_engine API）的许可声明与上游边界说明见 [NOTICE](NOTICE)。

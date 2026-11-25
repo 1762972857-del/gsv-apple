@@ -7,25 +7,38 @@ background lives in [docs/architecture.md](docs/architecture.md); the contract
 lives in [schemas/voicebundle-1.schema.json](schemas/voicebundle-1.schema.json)
 and [schemas/export-policy-1.schema.json](schemas/export-policy-1.schema.json).
 
-## 1. Priorities and communication
+## 1. Priorities, communication, and agent roles
 
-- Execution efficiency comes first. Never trade Apple Silicon latency, memory,
-  or energy for code that is merely easier to read. Build the fastest correct
-  design, then explain it.
-- Explain project changes to the user in clear, beginner-friendly Chinese:
-  plain metaphor first, then the precise term.
-- Write all source comments, docstrings, commit messages, schema descriptions,
-  and this file in English.
-- Every new function documents its purpose, parameters, return value, and
-  thrown errors. Use type hints (Python) and explicit types on public Swift APIs.
-- Explain an unfamiliar API where it is first used, including its important
-  arguments (e.g. `MLModelConfiguration.functionName`,
-  `MLPredictionOptions.outputBackings`, `ct.StateType`, `torch.export.export`,
-  `coreai-build compile --preferred-compute`, `os_proc_available_memory()`).
-- Explain the purpose of every loop and every tensor shape change next to the
-  code, e.g. `# [1, 192, 2*B] -> [1, 192, T_valid]: drop padded frames`.
+- **Execution efficiency first**: Never trade Apple Silicon latency, memory, or
+  energy for simpler-looking code. Build the fastest, leanest correct design.
+- **Chat reporting (no code in chat)**: In normal development updates, report
+  only **current progress**, **next steps**, and brief plain-Chinese
+  explanations of any **unfamiliar concepts** involved. **Do not paste code
+  into chat replies** unless the user explicitly asks for code.
+- **Orchestrator stage updates**: Before invoking tools or dispatching a stage
+  of work, output a concise stage delta to the user first instead of working
+  silently end-to-end, and provide brief mid-flight progress updates during
+  long tool or swarm runs (applies to the main agent/orchestrator only;
+  subagents/swarm workers keep their default cadence reporting back to the
+  orchestrator).
+- **Architectural decision questions**: When raising architectural choices to
+  the user, illustrate trade-offs with concrete real-world examples, indicate
+  which option fits better, and summarize the advantages of each choice.
+- **Lean source code**: Do **not** add non-essential API docstrings, redundant
+  type annotations, or tutorial-style comments explaining APIs, loops, or
+  tensor shapes. Keep comments minimal (in English) and reserve them for
+  non-obvious invariants, safety constraints, or compiler/hardware workarounds.
+  Commit messages, schema descriptions, and this file remain in English.
+- **Orchestrator vs. subagent division of labor**:
+  - **Main agent (Architect & Global Orchestrator)**: Responsible only for
+    architecture discussion, planning, global orchestration, reviewing worker
+    results, and communicating with the user. **Do not personally write or
+    modify code unless explicitly instructed by the user.**
+  - **Subagents / swarm workers**: Perform implementation, testing,
+    verification, and file edits, pinned by default to **`gemini-4-neon-high`**
+    (`Gemini 4 Neon (High)`) unless the user specifies another model.
 - Work in small, verifiable stages (milestones M0-M4). Each stage states what
-  was run, what passed, and what is still unverified.
+  was run, what passed, and what remains unverified.
 
 ## 2. Immutable Base vs Pluggable Extensions
 

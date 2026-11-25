@@ -360,4 +360,122 @@ final class ManifestAndVoicePromptTests: XCTestCase {
         }
         XCTAssertThrowsError(try VoiceBundleManifest.decodeAndValidate(from: badStats))
     }
+
+    func testMalformedAndCorruptedVoiceBundleLoading() throws {
+        let (bundleURL, manifest) = try MockBundleGenerator.createTemporaryVITSBundle(
+            sampleRate: 32_000,
+            hopSamples: 640,
+            coreFrames: 128,
+            haloFrames: 16,
+            receptiveFieldFrames: 11
+        )
+        tempDirs.append(bundleURL)
+        let manifestURL = bundleURL.appendingPathComponent("bundle_manifest.json")
+        let baseRaw = try Data(contentsOf: manifestURL)
+
+        func mutatedJSON(_ mutate: (inout [String: Any]) -> Void) throws -> Data {
+            var obj = try XCTUnwrap(JSONSerialization.jsonObject(with: baseRaw) as? [String: Any])
+            mutate(&obj)
+            return try JSONSerialization.data(withJSONObject: obj)
+        }
+
+        // Bad JSON syntax rejected with manifestDecodeFailed.
+        let malformedJSON = Data("{\"schema\": \"gsv-voicebundle/1.0\", broken".utf8)
+        XCTAssertThrowsError(try VoiceBundleManifest.decodeAndValidate(from: malformedJSON)) { err in
+            guard case GSVError.manifestDecodeFailed = err else {
+                XCTFail("Expected manifestDecodeFailed, got \(err)")
+                return
+            }
+        }
+
+        // Cross-field violation: halo < receptive_field_frames and mismatched frames equation.
+        let badHalo = try mutatedJSON { root in
+            var pipeline = root["pipeline"] as! [String: Any]
+            var voc = pipeline["vocoder"] as! [String: Any]
+            voc["receptive_field_frames"] = 20
+            voc["window"] = ["frames": 160, "core": 128, "halo": 16]
+            pipeline["vocoder"] = voc
+            root["pipeline"] = pipeline
+        }
+        XCTAssertThrowsError(try VoiceBundleManifest.decodeAndValidate(from: badHalo)) { err in
+            guard case GSVError.manifestValidationFailed = err else {
+                XCTFail("Expected manifestValidationFailed, got \(err)")
+                return
+            }
+        }
+
+        // Unsorted / duplicate prefill buckets rejected.
+        let dupBuckets = try mutatedJSON { root in
+            var pipeline = root["pipeline"] as! [String: Any]
+            var sem = pipeline["semantic"] as! [String: Any]
+            sem["prefill_buckets"] = [256, 256]
+            pipeline["semantic"] = sem
+            root["pipeline"] = pipeline
+        }
+        XCTAssertThrowsError(try VoiceBundleManifest.decodeAndValidate(from: dupBuckets))
+
+        // Path traversal `../` in voice prompt path rejected.
+        let badVoiceRelpath = try mutatedJSON { root in
+            var voices = root["voices"] as! [String: Any]
+            var prompts = voices["prompts"] as! [String: Any]
+            var def = prompts["default"] as! [String: Any]
+            def["path"] = "../escape/default.bin"
+            prompts["default"] = def
+            voices["prompts"] = prompts
+            root["voices"] = voices
+        }
+        XCTAssertThrowsError(try VoiceBundleManifest.decodeAndValidate(from: badVoiceRelpath))
+
+        // Tensor slice extending beyond declared voice file byte size rejected.
+        let truncatedTensorRange = try mutatedJSON { root in
+            var voices = root["voices"] as! [String: Any]
+            var prompts = voices["prompts"] as! [String: Any]
+            var def = prompts["default"] as! [String: Any]
+            var tensors = def["tensors"] as! [String: Any]
+            var ge = tensors["ge"] as! [String: Any]
+            ge["offset"] = 56
+            ge["byte_length"] = 16
+            tensors["ge"] = ge
+            def["tensors"] = tensors
+            prompts["default"] = def
+            voices["prompts"] = prompts
+            root["voices"] = voices
+        }
+        XCTAssertThrowsError(try VoiceBundleManifest.decodeAndValidate(from: truncatedTensorRange))
+
+        // Truncated `.bin` file on disk rejected by VoicePromptStore.
+        let voiceURL = bundleURL.appendingPathComponent("voices/default.bin")
+        let originalBlob = try Data(contentsOf: voiceURL)
+        try originalBlob.prefix(originalBlob.count - 8).write(to: voiceURL)
+
+        let store = VoicePromptStore(bundleURL: bundleURL, manifest: manifest)
+        XCTAssertThrowsError(try store.loadPrompt(verifySHA256: false)) { err in
+            guard case GSVError.voicePromptIntegrityFailed = err else {
+                XCTFail("Expected voicePromptIntegrityFailed for truncated file, got \(err)")
+                return
+            }
+        }
+
+        // SHA-256 mismatch with matching byte length rejected.
+        var flipped = originalBlob
+        flipped[flipped.count - 1] ^= 0x01
+        try flipped.write(to: voiceURL)
+        store.clearCache()
+        XCTAssertThrowsError(try store.loadPrompt(verifySHA256: true)) { err in
+            guard case GSVError.voicePromptIntegrityFailed = err else {
+                XCTFail("Expected voicePromptIntegrityFailed for sha256 mismatch, got \(err)")
+                return
+            }
+        }
+
+        // Missing voice `.bin` file rejected.
+        try FileManager.default.removeItem(at: voiceURL)
+        store.clearCache()
+        XCTAssertThrowsError(try store.loadPrompt(verifySHA256: true)) { err in
+            guard case GSVError.voicePromptIntegrityFailed = err else {
+                XCTFail("Expected voicePromptIntegrityFailed for missing voice file, got \(err)")
+                return
+            }
+        }
+    }
 }

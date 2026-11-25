@@ -4,12 +4,14 @@ import Foundation
 import GSVRuntime
 import os
 
-/// Output mode selected for ``AudioStreamPlayer``.
 public enum AudioPlaybackMode: String, Sendable, Equatable {
-    /// Real hardware `AVAudioEngine` output through `mainMixerNode` and the active audio route.
     case hardwareEngine
-    /// Offline manual rendering mode for deterministic tests without a hardware output device.
     case manualRender
+}
+
+public enum AudioSessionOwnership: String, Sendable, Equatable {
+    case sdkManaged
+    case hostManaged
 }
 
 /// Hardware-anchored playback timeline snapshot at the player's configured sample rate.
@@ -44,11 +46,15 @@ public final class AudioStreamPlayer: @unchecked Sendable {
     public let sampleRate: Int
     public let requestedMode: AudioPlaybackMode
     public let activeMode: AudioPlaybackMode
+    public let sessionOwnership: AudioSessionOwnership
     public let maxPendingChunks: Int
     public let pcmFormat: AVAudioFormat
 
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
+    private let sessionConfigurator: (@Sendable () throws -> Void)?
+    private let engineStarter: (@Sendable (AVAudioEngine) throws -> Void)?
+    private var configChangeObserver: NSObjectProtocol?
 
     // Strict lock ordering: acquire `controlLock` BEFORE `stateCondition`; never acquire `controlLock`
     // inside `stateCondition` or inside `scheduleBuffer` completion callbacks.
@@ -70,6 +76,8 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         var onPlaybackStarted: (@Sendable (UUID) -> Void)?
         var onStarvationChanged: (@Sendable (UUID, Bool, Int) -> Void)?
         var onPlaybackCompleted: (@Sendable (UUID) -> Void)?
+        var onEngineConfigurationChanged: (@Sendable () -> Void)?
+        var onEngineRecoveryFailed: (@Sendable (Error) -> Void)?
     }
 
     // Mutable playback timeline state guarded exclusively by `stateCondition`.
@@ -111,47 +119,63 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         set { callbackLock.withLock { $0.onStarvationChanged = newValue } }
     }
 
-    /// Optional callback fired once when all chunks have drained via `.dataPlayedBack` (or `.dataConsumed` in offline mode).
     public var onPlaybackCompleted: (@Sendable (UUID) -> Void)? {
         get { callbackLock.withLock { $0.onPlaybackCompleted } }
         set { callbackLock.withLock { $0.onPlaybackCompleted = newValue } }
     }
 
-    /// Initialize an `AVAudioEngine` streaming player configured dynamically from a ``VoiceBundleManifest``.
-    ///
-    /// - Parameters:
-    ///   - manifest: Validated ``VoiceBundleManifest`` supplying `audio.sample_rate`.
-    ///   - mode: Requested audio backend (`.hardwareEngine` or `.manualRender`).
-    ///   - maxPendingChunks: Bounded backpressure queue limit (`>= 1`, default `4`).
-    ///   - allowManualFallback: Fallback to `.manualRender` if hardware engine startup fails (default `true`).
-    /// - Throws: ``GSVError.audioFailure`` if format creation or engine startup fails.
+    public var onEngineConfigurationChanged: (@Sendable () -> Void)? {
+        get { callbackLock.withLock { $0.onEngineConfigurationChanged } }
+        set { callbackLock.withLock { $0.onEngineConfigurationChanged = newValue } }
+    }
+
+    public var onEngineRecoveryFailed: (@Sendable (Error) -> Void)? {
+        get { callbackLock.withLock { $0.onEngineRecoveryFailed } }
+        set { callbackLock.withLock { $0.onEngineRecoveryFailed = newValue } }
+    }
+
     public convenience init(
         manifest: VoiceBundleManifest,
         mode: AudioPlaybackMode = .hardwareEngine,
         maxPendingChunks: Int = 4,
-        allowManualFallback: Bool = true
+        allowManualFallback: Bool = true,
+        sessionOwnership: AudioSessionOwnership = .sdkManaged
     ) throws {
         try self.init(
             sampleRate: manifest.audio.sampleRate,
             mode: mode,
             maxPendingChunks: maxPendingChunks,
-            allowManualFallback: allowManualFallback
+            allowManualFallback: allowManualFallback,
+            sessionOwnership: sessionOwnership
         )
     }
 
-    /// Initialize an `AVAudioEngine` streaming player at an explicit mono `Float32` sample rate.
-    ///
-    /// - Parameters:
-    ///   - sampleRate: Output PCM sample rate in Hz (e.g. `24_000`, `32_000`, `48_000`).
-    ///   - mode: Requested playback mode (`.hardwareEngine` by default).
-    ///   - maxPendingChunks: Maximum queued `AVAudioPCMBuffer` count before producer blocks (`>= 1`).
-    ///   - allowManualFallback: Fallback to `.manualRender` in headless environments lacking hardware audio.
-    /// - Throws: ``GSVError.audioFailure`` if the format or `AVAudioEngine` cannot start.
-    public init(
+    public convenience init(
         sampleRate: Int,
         mode: AudioPlaybackMode = .hardwareEngine,
         maxPendingChunks: Int = 4,
-        allowManualFallback: Bool = true
+        allowManualFallback: Bool = true,
+        sessionOwnership: AudioSessionOwnership = .sdkManaged
+    ) throws {
+        try self.init(
+            sampleRate: sampleRate,
+            mode: mode,
+            maxPendingChunks: maxPendingChunks,
+            allowManualFallback: allowManualFallback,
+            sessionOwnership: sessionOwnership,
+            sessionConfigurator: nil,
+            engineStarter: nil
+        )
+    }
+
+    internal init(
+        sampleRate: Int,
+        mode: AudioPlaybackMode = .hardwareEngine,
+        maxPendingChunks: Int = 4,
+        allowManualFallback: Bool = true,
+        sessionOwnership: AudioSessionOwnership = .sdkManaged,
+        sessionConfigurator: (@Sendable () throws -> Void)?,
+        engineStarter: (@Sendable (AVAudioEngine) throws -> Void)? = nil
     ) throws {
         guard sampleRate > 0,
               let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1) else {
@@ -159,24 +183,33 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         }
         self.sampleRate = sampleRate
         self.requestedMode = mode
+        self.sessionOwnership = sessionOwnership
         self.maxPendingChunks = max(1, maxPendingChunks)
         self.pcmFormat = format
+        self.sessionConfigurator = sessionConfigurator
+        self.engineStarter = engineStarter
 
         switch mode {
         case .hardwareEngine:
             engine.attach(playerNode)
             engine.connect(playerNode, to: engine.mainMixerNode, format: format)
             do {
-                try Self.configureAudioSessionIfNeeded()
+                try Self.configureAudioSession(
+                    ownership: sessionOwnership,
+                    mode: .hardwareEngine,
+                    configurator: sessionConfigurator
+                )
                 engine.prepare()
-                try engine.start()
+                try Self.startAudioEngine(engine, starter: engineStarter)
                 self.activeMode = .hardwareEngine
             } catch {
                 guard allowManualFallback else {
                     throw GSVError.audioFailure("Failed to start AVAudioEngine: \(error.localizedDescription)")
                 }
                 engine.stop()
-                engine.detach(playerNode)
+                if playerNode.engine != nil {
+                    engine.detach(playerNode)
+                }
                 engine.reset()
                 do {
                     try engine.enableManualRenderingMode(
@@ -187,7 +220,7 @@ public final class AudioStreamPlayer: @unchecked Sendable {
                     engine.attach(playerNode)
                     engine.connect(playerNode, to: engine.mainMixerNode, format: format)
                     engine.connect(engine.mainMixerNode, to: engine.outputNode, format: format)
-                    try engine.start()
+                    try Self.startAudioEngine(engine, starter: engineStarter)
                     self.activeMode = .manualRender
                 } catch let fallbackError {
                     throw GSVError.audioFailure("AVAudioEngine manual fallback failed: \(fallbackError.localizedDescription)")
@@ -195,8 +228,11 @@ public final class AudioStreamPlayer: @unchecked Sendable {
             }
         case .manualRender:
             do {
-                // `enableManualRenderingMode(.offline, ...)` decouples rendering from real-time AudioUnit clocks
-                // so unit tests can pull exact sample counts deterministically via `renderManualFrames(_:)`.
+                try Self.configureAudioSession(
+                    ownership: sessionOwnership,
+                    mode: .manualRender,
+                    configurator: sessionConfigurator
+                )
                 // Must be configured before attaching/connecting nodes so the mixer adopts `format`.
                 try engine.enableManualRenderingMode(
                     .offline,
@@ -206,15 +242,28 @@ public final class AudioStreamPlayer: @unchecked Sendable {
                 engine.attach(playerNode)
                 engine.connect(playerNode, to: engine.mainMixerNode, format: format)
                 engine.connect(engine.mainMixerNode, to: engine.outputNode, format: format)
-                try engine.start()
+                try Self.startAudioEngine(engine, starter: engineStarter)
                 self.activeMode = .manualRender
             } catch {
                 throw GSVError.audioFailure("Failed to enable AVAudioEngine manual render: \(error.localizedDescription)")
             }
         }
+
+        if activeMode == .hardwareEngine {
+            configChangeObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: nil
+            ) { [weak self] _ in
+                self?.handleEngineConfigurationChange()
+            }
+        }
     }
 
     deinit {
+        if let observer = configChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         stop()
         controlLock.lock()
         engine.stop()
@@ -265,7 +314,9 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         stateCondition.broadcast()
         stateCondition.unlock()
 
-        playerNode.stop()
+        if playerNode.engine != nil {
+            playerNode.stop()
+        }
         controlLock.unlock()
 
         if let oldObs = oldObserverToRemove {
@@ -351,8 +402,12 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         controlLock.lock()
         if !engine.isRunning {
             do {
-                try Self.configureAudioSessionIfNeeded()
-                try engine.start()
+                try Self.configureAudioSession(
+                    ownership: sessionOwnership,
+                    mode: activeMode,
+                    configurator: sessionConfigurator
+                )
+                try Self.startAudioEngine(engine, starter: engineStarter)
             } catch {
                 controlLock.unlock()
                 throw GSVError.audioFailure("Failed to restart AVAudioEngine: \(error.localizedDescription)")
@@ -531,13 +586,110 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         stateCondition.broadcast()
         stateCondition.unlock()
 
-        playerNode.stop()
+        if playerNode.engine != nil {
+            playerNode.stop()
+        }
         controlLock.unlock()
 
         if let obs = observerToRemove {
             tokenToCancel?.removeCancellationHandler(obs)
         }
         tokenToCancel?.cancel()
+    }
+
+    public func recoverAudioEngine() throws {
+        var oldTokenToCancel: GSVCancellationToken?
+        var oldObserverToRemove: UUID?
+        var recoveryError: Error?
+
+        controlLock.lock()
+        // Invalidate active generation and wake waiters before mutating engine graph.
+        stateCondition.lock()
+        oldTokenToCancel = activeCancellationToken
+        oldObserverToRemove = activeCancellationObserverID
+        nextGenerationCounter &+= 1
+        activeUtteranceID = nil
+        activeGenerationID = nextGenerationCounter
+        activeCancellationToken = nil
+        activeCancellationObserverID = nil
+        pendingBufferCount = 0
+        pendingSamples = 0
+        scheduledSamples = 0
+        completedSamples = 0
+        lastReportedPlayedSamples = 0
+        timelineBiasSamples = 0
+        producerFinished = false
+        isPlaying = false
+        isStarved = false
+        userPaused = false
+        starvationCount = 0
+        startedNotified = false
+        stateCondition.broadcast()
+        stateCondition.unlock()
+
+        if playerNode.engine != nil {
+            playerNode.stop()
+        }
+        engine.stop()
+        if playerNode.engine != nil {
+            engine.detach(playerNode)
+        }
+        engine.reset()
+
+        do {
+            if activeMode == .manualRender {
+                try engine.enableManualRenderingMode(
+                    .offline,
+                    format: pcmFormat,
+                    maximumFrameCount: 4096
+                )
+                engine.attach(playerNode)
+                engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
+                engine.connect(engine.mainMixerNode, to: engine.outputNode, format: pcmFormat)
+            } else {
+                engine.attach(playerNode)
+                engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
+            }
+            try Self.configureAudioSession(
+                ownership: sessionOwnership,
+                mode: activeMode,
+                configurator: sessionConfigurator
+            )
+            engine.prepare()
+            try Self.startAudioEngine(engine, starter: engineStarter)
+        } catch {
+            recoveryError = error
+        }
+        controlLock.unlock()
+
+        if let obs = oldObserverToRemove {
+            oldTokenToCancel?.removeCancellationHandler(obs)
+        }
+        oldTokenToCancel?.cancel()
+
+        if let recoveryError {
+            if let gsvError = recoveryError as? GSVError {
+                throw gsvError
+            }
+            throw GSVError.audioFailure("Failed to recover AVAudioEngine: \(recoveryError.localizedDescription)")
+        }
+    }
+
+    public func handleEngineConfigurationChange() {
+        if let cb = onEngineConfigurationChanged {
+            callbackQueue.async { cb() }
+        }
+        // Recover off the notification thread to preserve strict controlLock -> stateCondition order.
+        controlDispatchQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                try self.recoverAudioEngine()
+            } catch {
+                if let failCb = self.onEngineRecoveryFailed {
+                    self.callbackQueue.async { failCb(error) }
+                }
+            }
+        }
     }
 
     /// Atomically halt playback only if `utteranceID` (and optional `generationID`) is still active.
@@ -577,7 +729,9 @@ public final class AudioStreamPlayer: @unchecked Sendable {
         stateCondition.broadcast()
         stateCondition.unlock()
 
-        playerNode.stop()
+        if playerNode.engine != nil {
+            playerNode.stop()
+        }
         controlLock.unlock()
 
         if let obs = observerToRemove {
@@ -709,12 +863,33 @@ public final class AudioStreamPlayer: @unchecked Sendable {
 
     // MARK: - Private Helpers
 
-    private static func configureAudioSessionIfNeeded() throws {
+    private static func configureAudioSession(
+        ownership: AudioSessionOwnership,
+        mode: AudioPlaybackMode,
+        configurator: (@Sendable () throws -> Void)?
+    ) throws {
+        guard ownership == .sdkManaged else { return }
+        if let configurator {
+            try configurator()
+            return
+        }
         #if os(iOS)
+        guard mode == .hardwareEngine else { return }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .default, options: [])
         try session.setActive(true)
         #endif
+    }
+
+    private static func startAudioEngine(
+        _ engine: AVAudioEngine,
+        starter: (@Sendable (AVAudioEngine) throws -> Void)?
+    ) throws {
+        if let starter {
+            try starter(engine)
+        } else {
+            try engine.start()
+        }
     }
 
     private func wakeBackpressureWaiters() {

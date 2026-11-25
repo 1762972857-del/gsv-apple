@@ -1,0 +1,45 @@
+gsv-apple Third-Party Notices
+=============================
+
+This repository is licensed under the MIT License (see `LICENSE`).
+
+No Upstream GPT-SoVITS Code or Model Data Bundled
+-------------------------------------------------
+This repository does NOT bundle or redistribute any upstream GPT-SoVITS source
+code, model weights, checkpoints, compiled Apple models, reference audio,
+voice-prompt features, or prebuilt language dictionaries. When users run the
+Mac export factory, any required upstream GPT-SoVITS code or user checkpoints
+are supplied locally outside this repository and executed in isolated temporary
+working copies.
+
+Third-Party Components Referenced or Integrated by Language Frontends
+---------------------------------------------------------------------
+When building or linking the Japanese text frontend (`ja-openjtalk`) from
+source, the following third-party components may be fetched or linked locally
+outside this repository under their respective open-source licenses:
+
+1. OpenJTalk
+   - License: Modified BSD License (3-clause BSD)
+   - Copyright: Nagoya Institute of Technology, Department of Computer Science
+   - Upstream: https://open-jtalk.sourceforge.net/
+
+2. naist-jdic (NAIST Japanese Dictionary)
+   - License: BSD License
+   - Copyright: Nara Institute of Science and Technology (NAIST)
+   - Note: Dictionary binaries are never committed to this repository and must
+     be fetched or built locally with checksum verification.
+
+3. MeCab (Yet Another Part-of-Speech and Morphological Analyzer)
+   - License: Tri-licensed under GPL, LGPL, or BSD; used by gsv-apple under the
+     BSD License option.
+   - Copyright: Taku Kudo and Nippon Telegraph and Telephone Corporation (NTT)
+   - Upstream: https://taku910.github.io/mecab/
+
+4. hts_engine API
+   - License: Modified BSD License (3-clause BSD)
+   - Copyright: Nagoya Institute of Technology, Department of Computer Science
+   - Upstream: https://hts-engine.sourceforge.net/
+
+Redistributions of applications linking these components must retain their
+respective copyright notices, license conditions, and disclaimers in accordance
+with each component's BSD license terms.
