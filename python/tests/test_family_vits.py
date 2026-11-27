@@ -25,9 +25,11 @@ from gsv_apple.core.interfaces import (
 )
 from gsv_apple.core.planners import VocoderWindowPlanner
 from gsv_apple.plugins.family_vits import (
+    DEFAULT_UPSTREAM_COMMIT,
     GPTPrefillWrapper,
     GPTStepWrapper,
     MaskedVocoderWrapper,
+    REQUIRED_UPSTREAM_FILES,
     ReferenceConditionWrapper,
     UpstreamSourceManager,
     VITSFamilyPlugin,
@@ -35,9 +37,12 @@ from gsv_apple.plugins.family_vits import (
     VITSPriorWrapper,
     build_prefill_pack,
     detect_sovits_header_tag,
+    discover_pretrained_assets,
     load_sovits_checkpoint,
     load_tiny_vits_models,
+    probe_upstream_layout,
     run_sliding_window_vocoder,
+    save_sovits_checkpoint,
 )
 
 
@@ -566,6 +571,116 @@ class FamilyVITSTest(unittest.TestCase):
             # L4 firewall refuses work_dir inside git repo.
             with self.assertRaises(OutputPathFirewallError):
                 mgr.prepare_temp_copy(REPO_ROOT / "illegal_upstream", local_source=local_repo)
+
+    def test_scheme1_non_git_snapshot_probe_strict_and_pretrained_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            snap = td_path / "snapshot"
+            for rel in REQUIRED_UPSTREAM_FILES:
+                f = snap / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("# stub\n", encoding="utf-8")
+
+            # Add fake pretrained_models assets that should be discovered read-only and NOT copied.
+            hubert_dir = snap / "GPT_SoVITS" / "pretrained_models" / "chinese-hubert-base"
+            hubert_dir.mkdir(parents=True, exist_ok=True)
+            (hubert_dir / "config.json").write_text("{}", encoding="utf-8")
+            sv_file = snap / "GPT_SoVITS" / "pretrained_models" / "sv" / "pretrained_eres2netv2w24s4ep4.ckpt"
+            sv_file.parent.mkdir(parents=True, exist_ok=True)
+            sv_file.write_bytes(b"sv-stub")
+
+            self.assertEqual(probe_upstream_layout(snap), [])
+            discovered = discover_pretrained_assets(snap)
+            self.assertEqual(discovered["hubert"], hubert_dir.resolve())
+            self.assertEqual(discovered["sv"], sv_file.resolve())
+
+            mgr = UpstreamSourceManager(commit=DEFAULT_UPSTREAM_COMMIT)
+            ws = mgr.prepare_workspace(td_path / "work_ok", local_source=snap, strict_upstream=False)
+            self.assertEqual(ws.source_mode, "local_unpinned")
+            self.assertIsNone(ws.resolved_commit)
+            self.assertTrue(len(ws.warnings) >= 1)
+            self.assertEqual(ws.discovered_pretrained["hubert"], hubert_dir.resolve())
+            self.assertEqual(ws.discovered_pretrained["sv"], sv_file.resolve())
+            # Huge pretrained_models directory must NOT be copied into temp workspace.
+            self.assertFalse((ws.root / "GPT_SoVITS" / "pretrained_models").exists())
+
+            # strict_upstream=True rejects non-git snapshot.
+            with self.assertRaises(ValueError):
+                mgr.prepare_workspace(td_path / "work_strict", local_source=snap, strict_upstream=True)
+
+            # Missing required module fails probe with clear actionable error.
+            broken = td_path / "broken_snapshot"
+            (broken / "GPT_SoVITS").mkdir(parents=True)
+            missing = probe_upstream_layout(broken)
+            self.assertEqual(len(missing), len(REQUIRED_UPSTREAM_FILES))
+            with self.assertRaises(ValueError) as ctx:
+                mgr.prepare_workspace(td_path / "work_broken", local_source=broken, strict_upstream=False)
+            self.assertIn("t2s_model.py", str(ctx.exception))
+
+            # Git checkout with mismatched commit passes with warning when strict=False, fails when strict=True.
+            for cmd in (
+                ["git", "-C", str(snap), "init"],
+                ["git", "-C", str(snap), "config", "user.email", "test@example.com"],
+                ["git", "-C", str(snap), "config", "user.name", "Tester"],
+                ["git", "-C", str(snap), "add", "GPT_SoVITS/utils.py"],
+                ["git", "-C", str(snap), "commit", "-m", "stub"],
+            ):
+                subprocess.run(cmd, check=True, capture_output=True)
+            ws_git_mismatch = mgr.prepare_workspace(
+                td_path / "work_git_unpinned", local_source=snap, strict_upstream=False
+            )
+            self.assertEqual(ws_git_mismatch.source_mode, "local_unpinned")
+            self.assertIsNotNone(ws_git_mismatch.resolved_commit)
+            self.assertTrue(len(ws_git_mismatch.warnings) >= 1)
+            with self.assertRaises(ValueError):
+                mgr.prepare_workspace(td_path / "work_git_strict", local_source=snap, strict_upstream=True)
+
+    def test_load_sovits_checkpoint_unpickles_hparams_without_utils_on_sys_path(self) -> None:
+        import sys
+        import types
+
+        # Temporarily register a fake utils.HParams to serialize a real-format pickled checkpoint,
+        # then remove it from sys.modules and verify load_sovits_checkpoint resolves it cleanly.
+        fake_utils = types.ModuleType("utils")
+
+        class HParams:
+            def __init__(self, **kwargs: Any) -> None:
+                for k, v in kwargs.items():
+                    setattr(self, k, HParams(**v) if type(v) is dict else v)
+
+        HParams.__module__ = "utils"
+        HParams.__qualname__ = "HParams"
+        fake_utils.HParams = HParams  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_path = Path(td) / "real_like_sovits.pth"
+            prev_utils = sys.modules.get("utils")
+            sys.modules["utils"] = fake_utils
+            try:
+                hps = HParams(
+                    data={"sampling_rate": 32000, "hop_length": 640},
+                    model={
+                        "version": "v2ProPlus",
+                        "upsample_rates": [10, 8, 2, 2, 2],
+                        "upsample_kernel_sizes": [20, 16, 8, 2, 2],
+                    },
+                )
+                save_sovits_checkpoint(
+                    {"config": hps, "weight": {"dummy": torch.zeros(2, 2)}},
+                    ckpt_path,
+                    header_tag=b"06",
+                )
+            finally:
+                if prev_utils is None:
+                    sys.modules.pop("utils", None)
+                else:
+                    sys.modules["utils"] = prev_utils
+
+            self.assertNotIn("utils", sys.modules)
+            loaded = load_sovits_checkpoint(ckpt_path)
+            self.assertIsInstance(loaded["config"], dict)
+            self.assertEqual(loaded["config"]["data"]["sampling_rate"], 32000)
+            self.assertEqual(loaded["config"]["model"]["upsample_kernel_sizes"], [20, 16, 8, 2, 2])
 
 
 if __name__ == "__main__":

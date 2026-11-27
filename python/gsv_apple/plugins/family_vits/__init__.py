@@ -1,6 +1,18 @@
 from __future__ import annotations
 
 from gsv_apple.plugins.family_vits.plugin import VITSFamilyPlugin
+from gsv_apple.plugins.family_vits.real_adapter import (
+    RealGPTPrefillWrapper,
+    RealGPTStepWrapper,
+    RealMaskedVocoderWrapper,
+    RealVITSFlowWrapper,
+    RealVITSPriorWrapper,
+    export_real_vits_wrappers,
+    extract_real_voice_prompt,
+    load_real_gpt_decoder,
+    load_real_sovits_model,
+    run_real_pytorch_reference,
+)
 from gsv_apple.plugins.family_vits.tiny_model import (
     TinyStatefulGPT,
     TinySynthesizerTrn,
@@ -10,10 +22,14 @@ from gsv_apple.plugins.family_vits.tiny_model import (
 )
 from gsv_apple.plugins.family_vits.upstream import (
     DEFAULT_UPSTREAM_COMMIT,
+    REQUIRED_UPSTREAM_FILES,
     UPSTREAM_REPO_URL,
     UpstreamSourceManager,
+    UpstreamWorkspace,
     detect_sovits_header_tag,
+    discover_pretrained_assets,
     load_sovits_checkpoint,
+    probe_upstream_layout,
     save_sovits_checkpoint,
 )
 from gsv_apple.plugins.family_vits.wrappers import (
@@ -34,22 +50,36 @@ __all__ = [
     "GPTPrefillWrapper",
     "GPTStepWrapper",
     "MaskedVocoderWrapper",
+    "REQUIRED_UPSTREAM_FILES",
+    "RealGPTPrefillWrapper",
+    "RealGPTStepWrapper",
+    "RealMaskedVocoderWrapper",
+    "RealVITSFlowWrapper",
+    "RealVITSPriorWrapper",
     "ReferenceConditionWrapper",
     "TinyStatefulGPT",
     "TinySynthesizerTrn",
     "TinyVITSBundle",
     "UPSTREAM_REPO_URL",
     "UpstreamSourceManager",
+    "UpstreamWorkspace",
     "VITSFamilyPlugin",
     "VITSFlowWrapper",
     "VITSPriorWrapper",
     "build_prefill_attention_bias",
     "build_prefill_pack",
     "detect_sovits_header_tag",
+    "discover_pretrained_assets",
+    "export_real_vits_wrappers",
+    "extract_real_voice_prompt",
     "extract_vocoder_window",
+    "load_real_gpt_decoder",
+    "load_real_sovits_model",
     "load_sovits_checkpoint",
     "load_tiny_vits_models",
     "make_tiny_vits_checkpoints",
+    "probe_upstream_layout",
+    "run_real_pytorch_reference",
     "run_sliding_window_vocoder",
     "save_sovits_checkpoint",
 ]

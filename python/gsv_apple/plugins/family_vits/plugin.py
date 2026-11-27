@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import tempfile
 import wave
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -25,6 +26,10 @@ from gsv_apple.core.planners import (
     VocoderWindowPlanner,
 )
 from gsv_apple.core.process_runner import SubprocessStageRunner
+from gsv_apple.plugins.family_vits.real_adapter import (
+    export_real_vits_wrappers,
+    extract_real_voice_prompt,
+)
 from gsv_apple.plugins.family_vits.tiny_model import (
     load_tiny_vits_models,
     make_tiny_vits_checkpoints,
@@ -107,11 +112,22 @@ def _extract_model_config(
 
     inter_channels = int(s_model.get("inter_channels", 192))
     gin_channels = int(s_model.get("gin_channels", 1024))
-    ge_text_channels = int(s_model.get("ge_text_channels", 512))
+    ge_text_default = (
+        int(s_weight["ge_to512.weight"].shape[0]) if "ge_to512.weight" in s_weight else 512
+    )
+    ge_text_channels = int(s_model.get("ge_text_channels", ge_text_default))
     latent_frames_per_code = int(s_model.get("latent_frames_per_code", 2))
     codebook_size = int(s_model.get("codebook_size", 1024))
-    ref_spec_channels = int(s_model.get("ref_spec_channels", 704))
-    sv_dim = int(s_model.get("sv_dim", 20480))
+    ref_spec_default = (
+        int(s_weight["ref_enc.spectral.0.fc.weight"].shape[1])
+        if "ref_enc.spectral.0.fc.weight" in s_weight
+        else 704
+    )
+    ref_spec_channels = int(s_model.get("ref_spec_channels", ref_spec_default))
+    sv_dim_default = (
+        int(s_weight["sv_emb.weight"].shape[1]) if "sv_emb.weight" in s_weight else 20480
+    )
+    sv_dim = int(s_model.get("sv_dim", sv_dim_default))
 
     num_layers = int(g_model.get("num_layers", g_model.get("n_layer", 24)))
     num_head = int(g_model.get("num_head", g_model.get("head", 16)))
@@ -124,10 +140,11 @@ def _extract_model_config(
     max_pe_len = int(g_model.get("max_pe_len", 1024))
     kv_capacity = int(g_model.get("kv_capacity", max_pe_len))
 
-    # Infer actual embedding widths from weights when checkpoint metadata is partial.
-    if "ar_predict_layer.weight" in g_weight:
-        w_shape = tuple(g_weight["ar_predict_layer.weight"].shape)
-        vocab_size, model_dim = int(w_shape[0]), int(w_shape[1])
+    for key in ("ar_predict_layer.weight", "model.ar_predict_layer.weight"):
+        if key in g_weight:
+            w_shape = tuple(g_weight[key].shape)
+            vocab_size, model_dim = int(w_shape[0]), int(w_shape[1])
+            break
 
     model_config: dict[str, Any] = {
         "synthetic": bool(g_cfg.get("synthetic") and s_cfg.get("synthetic")),
@@ -222,6 +239,10 @@ def _export_wrappers_worker(payload: dict[str, Any], work_dir: Path) -> dict[str
     verified_work = ensure_output_outside_git_worktree(work_dir)
     ckpt_paths = {k: Path(v) for k, v in payload["checkpoint_paths"].items()}
     policy = payload["policy"]
+    upstream_commit = str(payload.get("upstream_commit", DEFAULT_UPSTREAM_COMMIT))
+    strict_upstream = bool(
+        payload.get("strict_upstream", policy.get("strict_upstream", False))
+    )
 
     gpt_ckpt = torch.load(ckpt_paths["gpt"], map_location="cpu", weights_only=False)
     sovits_ckpt = load_sovits_checkpoint(ckpt_paths["sovits"])
@@ -229,9 +250,12 @@ def _export_wrappers_worker(payload: dict[str, Any], work_dir: Path) -> dict[str
     _variant, _sr, model_config = _extract_model_config(gpt_ckpt, sovits_ckpt, header_tag)
 
     if not model_config["synthetic"]:
-        raise NotImplementedError(
-            "Real upstream checkpoint graph wrapping requires an isolated upstream checkout; "
-            "pass synthetic checkpoints or wire upstream loader via UpstreamSourceManager."
+        return export_real_vits_wrappers(
+            ckpt_paths,
+            verified_work,
+            policy,
+            upstream_commit=upstream_commit,
+            strict_upstream=strict_upstream,
         )
 
     bundle = load_tiny_vits_models(ckpt_paths)
@@ -512,6 +536,51 @@ def _export_wrappers_worker(payload: dict[str, Any], work_dir: Path) -> dict[str
     return {"stages": stages}
 
 
+def _extract_real_voice_worker(payload: dict[str, Any], work_dir: Path) -> dict[str, Any]:
+    from gsv_apple.core.interfaces import FrontendSegment
+
+    ckpt_paths = {k: Path(v) for k, v in payload["checkpoint_paths"].items()}
+    pre_ids = payload.get("pre_phone_ids")
+    pre_lang = payload.get("pre_language")
+
+    class _PrecomputedFrontend:
+        @property
+        def frontend_id(self) -> str:
+            return "precomputed"
+
+        @property
+        def symbol_set(self) -> str:
+            return "gsv-symbols-v2"
+
+        def text_to_segments(self, text: str, language: str | None = None) -> Sequence[FrontendSegment]:
+            del language
+            return (
+                FrontendSegment(
+                    text=text,
+                    phone_ids=tuple(int(x) for x in pre_ids),
+                    language=str(pre_lang or "ja"),
+                ),
+            )
+
+        def verify_assets(self, assets_dir: Path | None = None) -> bool:
+            del assets_dir
+            return True
+
+    frontend_arg: LanguageFrontendPlugin | None = (
+        _PrecomputedFrontend() if pre_ids is not None else None
+    )
+    return extract_real_voice_prompt(
+        ckpt_paths,
+        Path(payload["ref_audio_path"]),
+        str(payload["ref_text"]),
+        frontend_arg,
+        Path(payload["output_bin_path"]),
+        work_dir=work_dir,
+        upstream_commit=str(payload.get("upstream_commit", DEFAULT_UPSTREAM_COMMIT)),
+        strict_upstream=bool(payload.get("strict_upstream", False)),
+    )
+
+
 def _read_wav_mono_float32(path: Path) -> tuple[np.ndarray, int]:
     with wave.open(str(path), "rb") as wf:
         sr = wf.getframerate()
@@ -574,11 +643,13 @@ class VITSFamilyPlugin:
         *,
         upstream_commit: str = DEFAULT_UPSTREAM_COMMIT,
         use_subprocess: bool = True,
+        strict_upstream: bool = False,
     ) -> None:
         if _COMMIT_RE.match(upstream_commit) is None:
             raise ValueError(f"Invalid upstream_commit SHA: {upstream_commit!r}")
         self._upstream_commit = upstream_commit
         self._use_subprocess = bool(use_subprocess)
+        self._strict_upstream = bool(strict_upstream)
 
     @property
     def family_id(self) -> str:
@@ -603,7 +674,12 @@ class VITSFamilyPlugin:
         if "gpt" not in checkpoint_paths or "sovits" not in checkpoint_paths:
             raise KeyError("checkpoint_paths must include both 'gpt' and 'sovits'")
 
-        digests = {role: sha256_file(Path(p)) for role, p in checkpoint_paths.items()}
+        # Hash regular checkpoint files; skip optional directory entries like upstream_dir/hubert.
+        digests = {
+            role: sha256_file(Path(p))
+            for role, p in checkpoint_paths.items()
+            if p is not None and Path(p).is_file()
+        }
         gpt_ckpt = torch.load(checkpoint_paths["gpt"], map_location="cpu", weights_only=False)
         sovits_ckpt = load_sovits_checkpoint(checkpoint_paths["sovits"])
         header_tag = detect_sovits_header_tag(Path(checkpoint_paths["sovits"]))
@@ -643,13 +719,20 @@ class VITSFamilyPlugin:
         policy: Mapping[str, Any],
     ) -> Sequence[StageExportSpec]:
         verified_work = ensure_output_outside_git_worktree(work_dir)
+        strict_flag = bool(policy.get("strict_upstream", self._strict_upstream))
         payload = {
-            "checkpoint_paths": {k: str(Path(v).resolve()) for k, v in checkpoint_paths.items()},
+            "checkpoint_paths": {
+                k: str(Path(v).resolve())
+                for k, v in checkpoint_paths.items()
+                if v is not None
+            },
             "policy": dict(policy),
+            "upstream_commit": self._upstream_commit,
+            "strict_upstream": strict_flag,
         }
         # Avoid nesting subprocesses when already inside a dedicated pytorch worker.
         if self._use_subprocess and os.environ.get("GSV_STAGE_ROLE") != "pytorch":
-            result = SubprocessStageRunner().run_stage(
+            result = SubprocessStageRunner(default_timeout_s=600.0).run_stage(
                 "pytorch",
                 "gsv_apple.plugins.family_vits.plugin:_export_wrappers_worker",
                 payload,
@@ -676,10 +759,54 @@ class VITSFamilyPlugin:
         checkpoint_paths: Mapping[str, Path],
         ref_audio_path: Path,
         ref_text: str,
-        frontend: LanguageFrontendPlugin,
+        frontend: LanguageFrontendPlugin | None,
         output_bin_path: Path,
     ) -> Mapping[str, Any]:
         dest = ensure_output_outside_git_worktree(output_bin_path)
+        sovits_ckpt = load_sovits_checkpoint(checkpoint_paths["sovits"])
+        if not sovits_ckpt.get("config", {}).get("synthetic"):
+            pre_ids: list[int] | None = None
+            pre_lang: str | None = None
+            if frontend is not None:
+                segs = list(frontend.text_to_segments(ref_text))
+                pre_ids = [int(pid) for seg in segs for pid in seg.phone_ids]
+                if segs and _LANG_RE.match(segs[0].language):
+                    pre_lang = segs[0].language
+            if self._use_subprocess and os.environ.get("GSV_STAGE_ROLE") != "pytorch":
+                payload = {
+                    "checkpoint_paths": {
+                        k: str(Path(v).resolve())
+                        for k, v in checkpoint_paths.items()
+                        if v is not None
+                    },
+                    "ref_audio_path": str(Path(ref_audio_path).resolve()),
+                    "ref_text": ref_text,
+                    "output_bin_path": str(dest),
+                    "pre_phone_ids": pre_ids,
+                    "pre_language": pre_lang,
+                    "upstream_commit": self._upstream_commit,
+                    "strict_upstream": self._strict_upstream,
+                }
+                result = SubprocessStageRunner(default_timeout_s=300.0).run_stage(
+                    "pytorch",
+                    "gsv_apple.plugins.family_vits.plugin:_extract_real_voice_worker",
+                    payload,
+                )
+                return dict(result.payload)
+            with tempfile.TemporaryDirectory(prefix="gsv_real_voice_") as td:
+                return extract_real_voice_prompt(
+                    checkpoint_paths,
+                    Path(ref_audio_path),
+                    ref_text,
+                    frontend,
+                    dest,
+                    work_dir=Path(td),
+                    upstream_commit=self._upstream_commit,
+                    strict_upstream=self._strict_upstream,
+                )
+
+        if frontend is None:
+            raise ValueError("Synthetic voice prompt extraction requires a frontend plugin")
         segments = list(frontend.text_to_segments(ref_text))
         phone_ids_list = [int(pid) for seg in segments for pid in seg.phone_ids]
         if not phone_ids_list:
@@ -689,13 +816,6 @@ class VITSFamilyPlugin:
         pcm, sr = _read_wav_mono_float32(Path(ref_audio_path))
         if pcm.size == 0:
             raise ValueError(f"Reference audio is empty: {ref_audio_path}")
-
-        sovits_ckpt = load_sovits_checkpoint(checkpoint_paths["sovits"])
-        if not sovits_ckpt.get("config", {}).get("synthetic"):
-            raise NotImplementedError(
-                "Real checkpoint voice prompt extraction requires auxiliary hubert/sv assets "
-                "and an isolated upstream runtime."
-            )
 
         bundle = load_tiny_vits_models(checkpoint_paths)
         sovits = bundle.sovits.eval()
@@ -707,7 +827,9 @@ class VITSFamilyPlugin:
         # Derive deterministic 25 Hz codes, spectrogram, and SV vector directly from PCM.
         n_codes = max(4, min(256, int(round((pcm.size / float(sr)) * 25.0))))
         frames = np.array_split(pcm, n_codes)
-        energies = np.asarray([float(np.sqrt(np.mean(f * f) + 1e-12)) for f in frames], dtype=np.float32)
+        energies = np.asarray(
+            [float(np.sqrt(np.mean(f * f) + 1e-12)) for f in frames], dtype=np.float32
+        )
         codes_1d = np.floor(np.clip(energies, 0.0, 0.9999) * codebook_size).astype(np.int32)
         prompt_codes = codes_1d.reshape(1, n_codes)
 
