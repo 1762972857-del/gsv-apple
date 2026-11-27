@@ -13,8 +13,11 @@ CHAR_BIN_SHA256="888ee94c5a8a7a26d24ab3f1b7155441351954fd51ea06b4a2f78bd742492b2
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
-VENDOR_DIR="${REPO_ROOT}/swift/GSVKit/Vendor"
+VENDOR_DIR="${GSV_VENDOR_DIR:-${REPO_ROOT}/swift/GSVKit/Vendor}"
 VENDOR_LINK="${VENDOR_DIR}/OpenJTalk.xcframework"
+PACKAGE_SWIFT_PATH="${GSV_PACKAGE_SWIFT_PATH:-${REPO_ROOT}/swift/GSVKit/Package.swift}"
+SWIFTPM_MANIFEST_DB="${GSV_SWIFTPM_MANIFEST_DB:-${HOME}/Library/Caches/org.swift.swiftpm/manifests/manifest.db}"
+SWIFTPM_SQLITE_TIMEOUT_SEC="${GSV_SWIFTPM_SQLITE_TIMEOUT_SEC:-5.0}"
 
 DEFAULT_CACHE_ROOT="${GSV_CACHE_DIR:-${HOME}/Library/Application Support/gsv-apple}/openjtalk"
 OUTPUT_DIR="${DEFAULT_CACHE_ROOT}"
@@ -34,8 +37,10 @@ an out-of-repo cache directory using only Xcode command-line tools.
 Options:
   --output-dir <dir>   Out-of-repo cache directory (default:
                        ${GSV_CACHE_DIR:-$HOME/Library/Application Support/gsv-apple}/openjtalk)
-  --install-link       Symlink swift/GSVKit/Vendor/OpenJTalk.xcframework to the built framework
-  --unlink             Remove swift/GSVKit/Vendor/OpenJTalk.xcframework symlink and exit
+  --install-link       Symlink swift/GSVKit/Vendor/OpenJTalk.xcframework and clear matching
+                       SwiftPM manifest cache entries
+  --unlink             Remove swift/GSVKit/Vendor/OpenJTalk.xcframework symlink, clear matching
+                       SwiftPM manifest cache entries, and exit
   --fetch-dict         Download and SHA-256 verify open_jtalk_dic_utf_8-1.11 into <output-dir>
   --skip-build         Skip XCFramework build (combine with --fetch-dict or --install-link)
   -h, --help           Show this help message
@@ -46,6 +51,125 @@ Environment:
   GSV_CACHE_DIR        Base cache directory when --output-dir is omitted
   JOBS                 Parallel compiler jobs (default: hw.ncpu)
 EOF
+}
+
+invalidate_swiftpm_manifest_cache() {
+    if [ -f "${SWIFTPM_MANIFEST_DB}" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            python3 -B - "${SWIFTPM_MANIFEST_DB}" "${PACKAGE_SWIFT_PATH}" "${SWIFTPM_SQLITE_TIMEOUT_SEC}" <<'PY'
+import json
+import os
+import re
+import sqlite3
+import sys
+
+db_path, pkg_path, raw_timeout = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    timeout_sec = max(0.0, float(raw_timeout))
+except ValueError:
+    timeout_sec = 5.0
+
+targets = {
+    os.path.normpath(pkg_path),
+    os.path.normpath(os.path.abspath(pkg_path)),
+    os.path.normpath(os.path.realpath(pkg_path)),
+}
+target_basename = os.path.basename(os.path.normpath(pkg_path))
+fallback_patterns = [
+    re.compile(r'(?:^|[\s"\'=,:;(\[{])' + re.escape(t) + r'(?=$|[\s"\',;)\]}])')
+    for t in targets
+]
+
+
+def path_matches(candidate: str) -> bool:
+    norm = os.path.normpath(candidate)
+    if norm in targets:
+        return True
+    if os.path.isabs(norm) and os.path.basename(norm) == target_basename:
+        return os.path.normpath(os.path.realpath(norm)) in targets
+    return False
+
+
+def json_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from json_strings(item)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from json_strings(v)
+
+
+def value_matches(raw_value) -> bool:
+    if isinstance(raw_value, (bytes, bytearray, memoryview)):
+        text = bytes(raw_value).decode("utf-8", errors="ignore")
+    elif isinstance(raw_value, str):
+        text = raw_value
+    else:
+        return False
+
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+
+    if isinstance(parsed, dict) and isinstance(parsed.get("compilerCommandLine"), list):
+        return any(
+            isinstance(item, str) and path_matches(item)
+            for item in parsed["compilerCommandLine"]
+        )
+    if parsed is not None:
+        return any(path_matches(s) for s in json_strings(parsed))
+    return any(pat.search(text) is not None for pat in fallback_patterns)
+
+
+con = None
+try:
+    con = sqlite3.connect(db_path, timeout=timeout_sec)
+    cur = con.cursor()
+    cur.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='MANIFEST_CACHE' LIMIT 1"
+    )
+    if cur.fetchone() is None:
+        sys.exit(0)
+
+    matched = [
+        rowid
+        for rowid, value in cur.execute("SELECT rowid, value FROM MANIFEST_CACHE")
+        if value_matches(value)
+    ]
+    if matched:
+        with con:
+            con.executemany(
+                "DELETE FROM MANIFEST_CACHE WHERE rowid = ?",
+                [(rowid,) for rowid in matched],
+            )
+        noun = "entry" if len(matched) == 1 else "entries"
+        print(
+            f"[openjtalk] Cleared {len(matched)} stale SwiftPM manifest cache {noun} for {pkg_path}"
+        )
+except (sqlite3.Error, OSError) as exc:
+    print(
+        f"[openjtalk] warning: unable to update SwiftPM manifest cache ({db_path}): {exc}. "
+        "Quit Xcode (Cmd+Q) and remove ~/Library/Caches/org.swift.swiftpm/manifests before reopening.",
+        file=sys.stderr,
+    )
+finally:
+    if con is not None:
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
+PY
+        else
+            echo "[openjtalk] warning: python3 not found; skip clearing SwiftPM manifest cache (${SWIFTPM_MANIFEST_DB})" >&2
+        fi
+    fi
+
+    if [ "${GSV_SKIP_XCODE_CHECK:-0}" != "1" ] && pgrep -x Xcode >/dev/null 2>&1; then
+        echo "[openjtalk] NOTE: Xcode is running. Quit Xcode (Cmd+Q) and reopen the project so it drops its in-memory SwiftPM package graph cache."
+    fi
 }
 
 while [ "$#" -gt 0 ]; do
@@ -94,6 +218,7 @@ if [ "${UNLINK_ONLY}" -eq 1 ]; then
     if [ -d "${VENDOR_DIR}" ] && [ -z "$(ls -A "${VENDOR_DIR}")" ]; then
         rmdir "${VENDOR_DIR}"
     fi
+    invalidate_swiftpm_manifest_cache
     exit 0
 fi
 
@@ -713,8 +838,8 @@ fi
 
 if [ "${INSTALL_LINK}" -eq 1 ]; then
     xcf_dest="${OUTPUT_DIR}/OpenJTalk.xcframework"
-    if [ ! -d "${xcf_dest}" ]; then
-        echo "error: ${xcf_dest} does not exist; build first without --skip-build" >&2
+    if [ ! -d "${xcf_dest}" ] || [ ! -f "${xcf_dest}/Info.plist" ]; then
+        echo "error: ${xcf_dest} is missing or incomplete (Info.plist not found); build first without --skip-build" >&2
         exit 1
     fi
     mkdir -p "${VENDOR_DIR}"
@@ -726,4 +851,5 @@ if [ "${INSTALL_LINK}" -eq 1 ]; then
     fi
     ln -s "${xcf_dest}" "${VENDOR_LINK}"
     echo "[openjtalk] Linked ${VENDOR_LINK} -> ${xcf_dest}"
+    invalidate_swiftpm_manifest_cache
 fi

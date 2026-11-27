@@ -134,9 +134,9 @@ struct DemoStrings: Sendable {
 
     var openJTalkNotBuiltDetail: String {
         language.pick(
-            zh: "请在 Mac 端运行 tools/build_openjtalk.sh --install-link --fetch-dict 生成并链接 OpenJTalk.xcframework 后重新编译，并随包或文稿目录放置 open_jtalk_dic_utf_8-1.11。",
-            en: "Run tools/build_openjtalk.sh --install-link --fetch-dict on Mac to build and link OpenJTalk.xcframework, rebuild the app, and provide open_jtalk_dic_utf_8-1.11.",
-            ja: "Mac で tools/build_openjtalk.sh --install-link --fetch-dict を実行して OpenJTalk.xcframework を生成・リンク後に再ビルドし、open_jtalk_dic_utf_8-1.11 を配置してください。"
+            zh: "请在 Mac 端运行 tools/build_openjtalk.sh --install-link --fetch-dict（若已打开 Xcode 请先 Cmd+Q 退出后重开并 Clean Build），并随包或文稿目录放置 open_jtalk_dic_utf_8-1.11。",
+            en: "Run tools/build_openjtalk.sh --install-link --fetch-dict on Mac (quit Xcode with Cmd+Q and reopen for a clean build if it was already open), and provide open_jtalk_dic_utf_8-1.11.",
+            ja: "Mac で tools/build_openjtalk.sh --install-link --fetch-dict を実行し（Xcode 起動中だった場合は Cmd+Q で完全終了後に再起動してクリーンビルド）、open_jtalk_dic_utf_8-1.11 を配置してください。"
         )
     }
 

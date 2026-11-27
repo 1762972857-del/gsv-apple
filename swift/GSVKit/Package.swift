@@ -3,10 +3,10 @@ import Foundation
 import PackageDescription
 
 let packageDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let openJTalkXCFrameworkPath = packageDirectory
-    .appendingPathComponent("Vendor/OpenJTalk.xcframework")
+let openJTalkInfoPlistPath = packageDirectory
+    .appendingPathComponent("Vendor/OpenJTalk.xcframework/Info.plist")
     .path
-let hasOpenJTalk = FileManager.default.fileExists(atPath: openJTalkXCFrameworkPath)
+let hasOpenJTalk = FileManager.default.fileExists(atPath: openJTalkInfoPlistPath)
 
 var frontendJADependencies: [Target.Dependency] = ["GSVRuntime"]
 var frontendJASwiftSettings: [SwiftSetting] = [.swiftLanguageMode(.v6)]
