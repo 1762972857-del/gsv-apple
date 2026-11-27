@@ -28,11 +28,12 @@ enum BundleSetupIssue: Equatable, Sendable {
 
 @MainActor
 final class DemoSpeechViewModel: ObservableObject {
-    typealias DemoPipeline = VITSPipeline<CoreMLBackend, JapaneseOpenJTalkFrontend>
+    typealias DemoPipeline = VITSPipeline<CoreMLBackend, AdaptiveJapaneseFrontend>
 
     @Published private(set) var phase: SpeechPhase = .idle
     @Published private(set) var setupIssue: BundleSetupIssue? = .noBundleFound
     @Published private(set) var isLoadingBundle = false
+    @Published private(set) var hasSufficientVoiceHeadroom = false
     @Published private(set) var loadedBundleName: String?
     @Published private(set) var loadedSampleRateHz: Int?
     @Published private(set) var availableVoices: [String] = []
@@ -49,20 +50,37 @@ final class DemoSpeechViewModel: ObservableObject {
     let strings = DemoStrings()
 
     private let standaloneMemoryMonitor = MemoryPressureMonitor(enableSystemSource: false)
+    private var loadedBundleURL: URL?
+    private var isRecoverableHeadroomFailure = false
+    private var resources: RuntimeResources?
     private var pipeline: DemoPipeline?
     private var coordinator: StreamingSynthesizerCoordinator<DemoPipeline>?
+    private var currentMaxTargetPhones: Int?
     private var activeUtteranceID: UUID?
     private var phaseBeforePause: SpeechPhase = .streamingPlayback
     private var synthesisStartNs: UInt64 = 0
-    private var loadTask: Task<Void, Never>?
 
     private let lifecycle = LifecycleBag()
 
-    private struct LoadedRuntime: Sendable {
+    private struct RuntimeResources: Sendable {
         let bundleURL: URL
         let manifest: VoiceBundleManifest
+        let frontend: AdaptiveJapaneseFrontend
+        let memoryManager: MemoryBudgetManager<CoreMLBackend>
+    }
+
+    private struct TargetPhoneBudget: Sendable, Equatable {
+        let maxTargetPhones: Int
+        let promptPhoneCount: Int
+        let promptCodeCount: Int
+    }
+
+    private struct LoadedRuntime: Sendable {
+        let resources: RuntimeResources
         let pipeline: DemoPipeline
         let coordinator: StreamingSynthesizerCoordinator<DemoPipeline>
+        let initialVoice: String
+        let maxTargetPhones: Int
     }
 
     init() {
@@ -77,7 +95,7 @@ final class DemoSpeechViewModel: ObservableObject {
     }
 
     var isReadyToSpeak: Bool {
-        coordinator != nil && setupIssue == nil && !isLoadingBundle
+        coordinator != nil && setupIssue == nil && hasSufficientVoiceHeadroom && !isLoadingBundle
     }
 
     var isActive: Bool {
@@ -146,12 +164,49 @@ final class DemoSpeechViewModel: ObservableObject {
     }
 
     func selectVoice(_ voice: String) {
+        let sameVoice = (selectedVoice == voice)
         selectedVoice = voice
+        guard let resources else {
+            if !sameVoice, isRecoverableHeadroomFailure, let bundleURL = loadedBundleURL {
+                loadBundle(at: bundleURL)
+            }
+            return
+        }
+        if sameVoice && hasSufficientVoiceHeadroom {
+            return
+        }
+
+        let budget = Self.computeTargetPhoneBudget(manifest: resources.manifest, voiceName: voice)
+        guard budget.maxTargetPhones > 0 else {
+            stop()
+            hasSufficientVoiceHeadroom = false
+            phase = .error(
+                strings.insufficientVoiceHeadroom(
+                    voice: voice,
+                    promptPhones: budget.promptPhoneCount,
+                    promptCodes: budget.promptCodeCount
+                )
+            )
+            return
+        }
+
+        if budget.maxTargetPhones != currentMaxTargetPhones {
+            // Cancel any queued utterance for the previous voice before widening/changing the frontend limit.
+            if isActive {
+                stop()
+            }
+            resources.frontend.updateMaxTargetPhones(budget.maxTargetPhones)
+            currentMaxTargetPhones = budget.maxTargetPhones
+        }
+        hasSufficientVoiceHeadroom = true
+        if case .error = phase {
+            phase = .idle
+        }
     }
 
     func speak(_ testCase: CuratedTestCase) {
         selectedTestCaseID = testCase.id
-        guard let coordinator else { return }
+        guard hasSufficientVoiceHeadroom, let coordinator else { return }
 
         let utteranceID = UUID()
         activeUtteranceID = utteranceID
@@ -210,19 +265,23 @@ final class DemoSpeechViewModel: ObservableObject {
             setupIssue = .loadFailed(error.localizedDescription)
         case .success(let pickedURL):
             let scoped = pickedURL.startAccessingSecurityScopedResource()
-            lifecycle.replaceSecurityScopedURL(scoped ? pickedURL : nil)
-
             guard let resolvedBundleURL = Self.resolveBundleDirectory(at: pickedURL) else {
+                if scoped {
+                    pickedURL.stopAccessingSecurityScopedResource()
+                }
+                resetLoadedBundle(clearMetadata: true)
+                lifecycle.replaceSecurityScopedURL(nil)
                 setupIssue = .loadFailed("bundle_manifest.json not found in \(pickedURL.lastPathComponent)")
                 return
             }
+            lifecycle.replaceSecurityScopedURL(scoped ? pickedURL : nil)
             loadBundle(at: resolvedBundleURL)
         }
     }
 
     func handleScenePhaseChanged(_ scenePhase: ScenePhase) {
         if scenePhase == .background {
-            pipeline?.memoryManager.handleDidEnterBackground()
+            (pipeline?.memoryManager ?? resources?.memoryManager)?.handleDidEnterBackground()
             refreshMemorySnapshot()
         } else if scenePhase == .active {
             refreshMemorySnapshot()
@@ -230,7 +289,7 @@ final class DemoSpeechViewModel: ObservableObject {
     }
 
     func handleMemoryWarning() {
-        pipeline?.memoryManager.handleMemoryWarning()
+        (pipeline?.memoryManager ?? resources?.memoryManager)?.handleMemoryWarning()
         refreshMemorySnapshot()
     }
 
@@ -242,100 +301,182 @@ final class DemoSpeechViewModel: ObservableObject {
         }
     }
 
-    private func loadBundle(at bundleURL: URL) {
+    private func resetLoadedBundle(clearMetadata: Bool) {
         stop()
-        loadTask?.cancel()
+        lifecycle.cancelLoadTask()
+        pipeline = nil
+        coordinator = nil
+        resources = nil
+        currentMaxTargetPhones = nil
+        hasSufficientVoiceHeadroom = false
+        isRecoverableHeadroomFailure = false
+        if clearMetadata {
+            loadedBundleURL = nil
+            loadedBundleName = nil
+            loadedSampleRateHz = nil
+            availableVoices = []
+            selectedVoice = nil
+        }
+    }
+
+    private func loadBundle(at bundleURL: URL) {
+        let isDifferentBundle = (loadedBundleURL != bundleURL)
+        let preferredVoice = selectedVoice
+
+        resetLoadedBundle(clearMetadata: isDifferentBundle)
+        loadedBundleURL = bundleURL
         isLoadingBundle = true
         setupIssue = nil
 
-        loadTask = Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) { () -> Result<LoadedRuntime, BundleLoadFailure> in
-                do {
-                    let manifestURL = bundleURL.appendingPathComponent("bundle_manifest.json")
-                    let manifest = try VoiceBundleManifest.load(from: manifestURL)
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            if Task.isCancelled { return }
+            let outcome: Result<LoadedRuntime, BundleLoadFailure>
+            do {
+                let manifestURL = bundleURL.appendingPathComponent("bundle_manifest.json")
+                let manifest = try VoiceBundleManifest.load(from: manifestURL)
+                if Task.isCancelled { return }
 
-                    guard OpenJTalkLabelProvider.isNativeBackendAvailable else {
-                        return .failure(.missingOpenJTalk(manifest))
-                    }
-
-                    guard let dictionaryURL = Self.locateOpenJTalkDictionary(bundleURL: bundleURL) else {
-                        return .failure(.missingDictionary(manifest))
-                    }
-                    let userDictURL = Self.locateUserDictionary(bundleURL: bundleURL)
-                    let maxPhones = Self.computeMaxTargetPhones(manifest: manifest)
-
-                    let backend = CoreMLBackend()
-                    let frontend = try JapaneseOpenJTalkFrontend(
-                        dictionaryURL: dictionaryURL,
-                        userDictionaryURL: userDictURL,
-                        maxTargetPhones: maxPhones
-                    )
-                    let pipeline = try VITSPipeline(
-                        manifest: manifest,
-                        bundleURL: bundleURL,
-                        backend: backend,
-                        frontend: frontend
-                    )
-                    let worker = SerialSynthesisWorker(pipeline: pipeline)
-                    let player = try AudioStreamPlayer(manifest: manifest)
-                    let coordinator = StreamingSynthesizerCoordinator(worker: worker, player: player)
-                    return .success(
-                        LoadedRuntime(
-                            bundleURL: bundleURL,
-                            manifest: manifest,
-                            pipeline: pipeline,
-                            coordinator: coordinator
-                        )
-                    )
-                } catch {
-                    return .failure(.error(error.localizedDescription))
+                guard OpenJTalkLabelProvider.isNativeBackendAvailable else {
+                    outcome = .failure(.missingOpenJTalk(manifest))
+                    await Self.deliverLoadOutcome(outcome, for: bundleURL, to: self)
+                    return
                 }
-            }.value
 
-            guard let self, !Task.isCancelled else { return }
-            self.isLoadingBundle = false
+                guard let dictionaryURL = Self.locateOpenJTalkDictionary(bundleURL: bundleURL) else {
+                    outcome = .failure(.missingDictionary(manifest))
+                    await Self.deliverLoadOutcome(outcome, for: bundleURL, to: self)
+                    return
+                }
+                let userDictURL = Self.locateUserDictionary(bundleURL: bundleURL)
+                let initialVoice: String
+                if let preferredVoice, manifest.voices.prompts[preferredVoice] != nil {
+                    initialVoice = preferredVoice
+                } else {
+                    initialVoice = manifest.voices.defaultVoice
+                }
+                let budget = Self.computeTargetPhoneBudget(manifest: manifest, voiceName: initialVoice)
+                guard budget.maxTargetPhones > 0 else {
+                    outcome = .failure(.insufficientHeadroom(manifest, initialVoice, budget))
+                    await Self.deliverLoadOutcome(outcome, for: bundleURL, to: self)
+                    return
+                }
+                if Task.isCancelled { return }
 
-            switch outcome {
-            case .success(let loaded):
-                self.applyManifestMetadata(loaded.manifest)
-                self.pipeline = loaded.pipeline
-                self.coordinator = loaded.coordinator
-                self.setupIssue = nil
-                self.wireCoordinatorCallbacks(loaded.coordinator)
-                self.refreshMemorySnapshot()
+                let backend = CoreMLBackend()
+                let labelProvider = try OpenJTalkLabelProvider(
+                    dictionaryURL: dictionaryURL,
+                    userDictionaryURL: userDictURL
+                )
+                if Task.isCancelled { return }
 
-            case .failure(.missingOpenJTalk(let manifest)):
-                self.applyManifestMetadata(manifest)
-                self.pipeline = nil
-                self.coordinator = nil
-                self.setupIssue = .openJTalkNotBuilt
+                let frontend = AdaptiveJapaneseFrontend(
+                    labelProvider: labelProvider,
+                    maxTargetPhones: budget.maxTargetPhones
+                )
+                let memoryManager = MemoryBudgetManager<CoreMLBackend>(policy: manifest.memoryPolicy)
+                let voiceStore = VoicePromptStore(bundleURL: bundleURL, manifest: manifest)
+                let pipeline = try VITSPipeline(
+                    manifest: manifest,
+                    bundleURL: bundleURL,
+                    backend: backend,
+                    frontend: frontend,
+                    memoryManager: memoryManager,
+                    voiceStore: voiceStore
+                )
+                if Task.isCancelled { return }
 
-            case .failure(.missingDictionary(let manifest)):
-                self.applyManifestMetadata(manifest)
-                self.pipeline = nil
-                self.coordinator = nil
-                self.setupIssue = .dictionaryMissing
-
-            case .failure(.error(let detail)):
-                self.pipeline = nil
-                self.coordinator = nil
-                self.setupIssue = .loadFailed(detail)
+                let worker = SerialSynthesisWorker(pipeline: pipeline)
+                let player = try AudioStreamPlayer(manifest: manifest)
+                let coordinator = StreamingSynthesizerCoordinator(worker: worker, player: player)
+                let resources = RuntimeResources(
+                    bundleURL: bundleURL,
+                    manifest: manifest,
+                    frontend: frontend,
+                    memoryManager: memoryManager
+                )
+                outcome = .success(
+                    LoadedRuntime(
+                        resources: resources,
+                        pipeline: pipeline,
+                        coordinator: coordinator,
+                        initialVoice: initialVoice,
+                        maxTargetPhones: budget.maxTargetPhones
+                    )
+                )
+            } catch {
+                outcome = .failure(.error(error.localizedDescription))
             }
+            if Task.isCancelled { return }
+            await Self.deliverLoadOutcome(outcome, for: bundleURL, to: self)
+        }
+        lifecycle.setLoadTask(task)
+    }
+
+    nonisolated private static func deliverLoadOutcome(
+        _ outcome: Result<LoadedRuntime, BundleLoadFailure>,
+        for bundleURL: URL,
+        to viewModel: DemoSpeechViewModel?
+    ) async {
+        await MainActor.run {
+            guard let viewModel, !Task.isCancelled, viewModel.loadedBundleURL == bundleURL else { return }
+            viewModel.applyLoadOutcome(outcome)
+        }
+    }
+
+    private func applyLoadOutcome(_ outcome: Result<LoadedRuntime, BundleLoadFailure>) {
+        isLoadingBundle = false
+        switch outcome {
+        case .success(let loaded):
+            applyManifestMetadata(loaded.resources.manifest, preferredVoice: loaded.initialVoice)
+            resources = loaded.resources
+            pipeline = loaded.pipeline
+            coordinator = loaded.coordinator
+            currentMaxTargetPhones = loaded.maxTargetPhones
+            hasSufficientVoiceHeadroom = true
+            isRecoverableHeadroomFailure = false
+            setupIssue = nil
+            wireCoordinatorCallbacks(loaded.coordinator)
+            refreshMemorySnapshot()
+
+        case .failure(.missingOpenJTalk(let manifest)):
+            applyManifestMetadata(manifest)
+            setupIssue = .openJTalkNotBuilt
+
+        case .failure(.missingDictionary(let manifest)):
+            applyManifestMetadata(manifest)
+            setupIssue = .dictionaryMissing
+
+        case .failure(.insufficientHeadroom(let manifest, let voice, let budget)):
+            applyManifestMetadata(manifest, preferredVoice: voice)
+            isRecoverableHeadroomFailure = true
+            setupIssue = .loadFailed(
+                strings.insufficientVoiceHeadroom(
+                    voice: voice,
+                    promptPhones: budget.promptPhoneCount,
+                    promptCodes: budget.promptCodeCount
+                )
+            )
+
+        case .failure(.error(let detail)):
+            setupIssue = .loadFailed(detail)
         }
     }
 
     private enum BundleLoadFailure: Error {
         case missingOpenJTalk(VoiceBundleManifest)
         case missingDictionary(VoiceBundleManifest)
+        case insufficientHeadroom(VoiceBundleManifest, String, TargetPhoneBudget)
         case error(String)
     }
 
-    private func applyManifestMetadata(_ manifest: VoiceBundleManifest) {
+    private func applyManifestMetadata(_ manifest: VoiceBundleManifest, preferredVoice: String? = nil) {
         loadedBundleName = manifest.displayName ?? manifest.bundleID
         loadedSampleRateHz = manifest.audio.sampleRate
         let sortedVoices = manifest.voices.prompts.keys.sorted()
         availableVoices = sortedVoices
-        if let current = selectedVoice, sortedVoices.contains(current) {
+        if let preferredVoice, sortedVoices.contains(preferredVoice) {
+            selectedVoice = preferredVoice
+        } else if let current = selectedVoice, sortedVoices.contains(current) {
             selectedVoice = current
         } else {
             selectedVoice = manifest.voices.defaultVoice
@@ -458,7 +599,7 @@ final class DemoSpeechViewModel: ObservableObject {
     }
 
     private func refreshMemorySnapshot() {
-        let monitor = pipeline?.memoryManager.monitor ?? standaloneMemoryMonitor
+        let monitor = (pipeline?.memoryManager ?? resources?.memoryManager)?.monitor ?? standaloneMemoryMonitor
         memorySnapshot = MemoryTelemetry.capture(using: monitor)
     }
 
@@ -542,16 +683,80 @@ final class DemoSpeechViewModel: ObservableObject {
         return candidates.first { fm.fileExists(atPath: $0.path) }
     }
 
-    nonisolated private static func computeMaxTargetPhones(manifest: VoiceBundleManifest) -> Int {
+    nonisolated private static func computeTargetPhoneBudget(
+        manifest: VoiceBundleManifest,
+        voiceName: String?
+    ) -> TargetPhoneBudget {
+        let promptPhones: Int
+        let promptCodes: Int
+        if let voiceName, let entry = manifest.voices.prompts[voiceName] {
+            promptPhones = tensorElementCount(entry.tensors["prompt_phone_ids"])
+            promptCodes = tensorElementCount(entry.tensors["prompt_codes"])
+        } else {
+            promptPhones = manifest.voices.prompts.values
+                .map { tensorElementCount($0.tensors["prompt_phone_ids"]) }
+                .max() ?? 0
+            promptCodes = manifest.voices.prompts.values
+                .map { tensorElementCount($0.tensors["prompt_codes"]) }
+                .max() ?? 0
+        }
+
+        let minGenSteps: Int
         switch manifest.pipeline {
         case .vits(let cfg):
-            if let maxAcoustic = cfg.acoustic.buckets.max(), maxAcoustic > 0 {
-                return min(500, maxAcoustic)
-            }
-            return 500
+            let maxAcoustic = cfg.acoustic.buckets.max() ?? 500
+            minGenSteps = min(64, max(16, maxAcoustic / 4))
         case .cfm:
-            return 500
+            minGenSteps = 16
         }
+
+        let computed = DemoPipeline.maxTargetPhones(
+            manifest: manifest,
+            promptPhoneCount: promptPhones,
+            promptCodeCount: promptCodes,
+            minGenerationSteps: minGenSteps
+        )
+        return TargetPhoneBudget(
+            maxTargetPhones: min(500, computed),
+            promptPhoneCount: promptPhones,
+            promptCodeCount: promptCodes
+        )
+    }
+
+    nonisolated private static func tensorElementCount(
+        _ slice: VoiceBundleManifest.VoicesSpec.VoicePromptEntry.TensorSliceSpec?
+    ) -> Int {
+        guard let shape = slice?.shape, !shape.isEmpty else { return 0 }
+        return shape.reduce(1) { acc, dim in
+            guard dim > 0 else { return 0 }
+            return acc * dim
+        }
+    }
+}
+
+final class AdaptiveJapaneseFrontend: TextFrontend, @unchecked Sendable {
+    let frontendID = "ja-openjtalk"
+    let symbolSet = "gsv-symbols-v2"
+
+    private let labelProvider: OpenJTalkLabelProvider
+    private let maxTargetPhonesLock: OSAllocatedUnfairLock<Int>
+
+    init(labelProvider: OpenJTalkLabelProvider, maxTargetPhones: Int) {
+        self.labelProvider = labelProvider
+        self.maxTargetPhonesLock = OSAllocatedUnfairLock(initialState: max(1, maxTargetPhones))
+    }
+
+    func updateMaxTargetPhones(_ value: Int) {
+        maxTargetPhonesLock.withLock { $0 = max(1, value) }
+    }
+
+    func process(text: String) throws -> [FrontendSegment] {
+        let limit = maxTargetPhonesLock.withLock { $0 }
+        let frontend = JapaneseOpenJTalkFrontend(
+            labelProvider: labelProvider,
+            maxTargetPhones: limit
+        )
+        return try frontend.process(text: text)
     }
 }
 
@@ -561,6 +766,7 @@ private struct ObserverBox: @unchecked Sendable {
 
 private final class LifecycleBag: @unchecked Sendable {
     private struct State: Sendable {
+        var loadTask: Task<Void, Never>?
         var memoryPollTask: Task<Void, Never>?
         var playbackPollTask: Task<Void, Never>?
         var securityScopedURL: URL?
@@ -568,6 +774,24 @@ private final class LifecycleBag: @unchecked Sendable {
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func setLoadTask(_ task: Task<Void, Never>) {
+        let previous = lock.withLock { state -> Task<Void, Never>? in
+            let old = state.loadTask
+            state.loadTask = task
+            return old
+        }
+        previous?.cancel()
+    }
+
+    func cancelLoadTask() {
+        let task = lock.withLock { state -> Task<Void, Never>? in
+            let old = state.loadTask
+            state.loadTask = nil
+            return old
+        }
+        task?.cancel()
+    }
 
     func setMemoryPollTask(_ task: Task<Void, Never>) {
         let previous = lock.withLock { state -> Task<Void, Never>? in
@@ -623,6 +847,7 @@ private final class LifecycleBag: @unchecked Sendable {
             state = State()
             return copy
         }
+        snapshot.loadTask?.cancel()
         snapshot.memoryPollTask?.cancel()
         snapshot.playbackPollTask?.cancel()
         snapshot.securityScopedURL?.stopAccessingSecurityScopedResource()

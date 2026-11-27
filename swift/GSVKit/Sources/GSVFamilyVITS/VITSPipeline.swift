@@ -42,7 +42,10 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
     @usableFromInline internal let acousticFlowStageID = "acoustic_flow"
     @usableFromInline internal let vocoderStageID = "vocoder"
 
+    private static var defaultKVCapacity: Int { 1024 }
+
     @usableFromInline internal let latentChannelsLock: OSAllocatedUnfairLock<Int?>
+    private let prewarmQueue = DispatchQueue(label: "com.gsvkit.vits.prewarm", qos: .utility)
 
     public init(
         manifest: VoiceBundleManifest,
@@ -116,7 +119,7 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
         )
         self.stepFunctionName = vitsConfig.semantic.functions.step
         self.vocoderFunctionName = vitsConfig.vocoder.function ?? "main"
-        self.kvCapacity = semArt.state?.kvCapacity ?? 1024
+        self.kvCapacity = semArt.state?.kvCapacity ?? Self.defaultKVCapacity
         self.kvDType = semArt.state?.dtype ?? .fp16
         self.vocabSize = vitsConfig.semantic.vocabSize ?? (vitsConfig.semantic.eosToken + 1)
         self.maxNewTokens = vitsConfig.semantic.maxNewTokens
@@ -130,6 +133,40 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
         self.geKey = "ge"
         self.geTextKey = "ge_text"
         self.latentChannelsLock = OSAllocatedUnfairLock(initialState: latentChannels)
+    }
+
+    public static func maxTargetPhones(
+        manifest: VoiceBundleManifest,
+        promptPhoneCount: Int,
+        promptCodeCount: Int,
+        minGenerationSteps: Int = 16
+    ) -> Int {
+        guard case .vits(let vitsConfig) = manifest.pipeline else { return 0 }
+        let refTotal = max(0, promptPhoneCount) + max(0, promptCodeCount)
+        let minSteps = max(0, minGenerationSteps)
+        let maxAcousticBucket = vitsConfig.acoustic.buckets.max() ?? vitsConfig.semantic.maxNewTokens
+        let maxPrefillBucket = vitsConfig.semantic.prefillBuckets.max() ?? 0
+        let kvCapacity = manifest.artifacts[vitsConfig.semantic.artifact]?.state?.kvCapacity ?? Self.defaultKVCapacity
+        let budget = min(
+            maxAcousticBucket,
+            min(maxPrefillBucket - refTotal, kvCapacity - refTotal - minSteps)
+        )
+        return max(0, budget)
+    }
+
+    public func maxTargetPhones(for voice: VoicePrompt, minGenerationSteps: Int = 16) throws -> Int {
+        let promptPhoneCount = try voice.withInt32Tensor(promptPhoneIDsKey) { buf, _ in buf.count }
+        let promptCodeCount = try voice.withInt32Tensor(promptCodesKey) { buf, _ in buf.count }
+        return Self.maxTargetPhones(
+            manifest: manifest,
+            promptPhoneCount: promptPhoneCount,
+            promptCodeCount: promptCodeCount,
+            minGenerationSteps: minGenerationSteps
+        )
+    }
+
+    internal func waitForPendingPrewarmForTesting() {
+        prewarmQueue.sync {}
     }
 
     @inlinable
@@ -187,7 +224,14 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
         let bucketCap = prefillBucket.capacity
         let kvRemaining = max(0, kvCapacity - l0)
         let maxSteps = min(maxNewTokens, min(kvRemaining, maxAcousticBucket))
-        guard maxSteps > 0 else { return (ContiguousArray<Int32>(), promptCodeCount) }
+        if maxSteps <= 0 {
+            if !segment.phoneIDs.isEmpty {
+                throw GSVError.backendFailure(
+                    "Semantic KV capacity exhausted before generation: l0=\(l0) (promptPhones=\(promptPhoneCount), targetPhones=\(segment.phoneIDs.count), promptCodes=\(promptCodeCount)), kvCapacity=\(kvCapacity), maxNewTokens=\(maxNewTokens), maxAcousticBucket=\(maxAcousticBucket)"
+                )
+            }
+            return (ContiguousArray<Int32>(), promptCodeCount)
+        }
 
         var tokenIDsTensor = try backend.makeTensor(shape: [1, bucketCap], dtype: .int32)
         var posIDsTensor = try backend.makeTensor(shape: [1, bucketCap], dtype: .int32)
@@ -277,6 +321,9 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
         scratch.ensureVocabCapacity(vocabSize, requiredTopK: samplerConfig.topK)
         scratch.withIOFloatBuffer(count: vocabSize) { _ in }
 
+        let stagePrewarmToken = GSVCancellationToken()
+        defer { stagePrewarmToken.cancel() }
+
         try memoryManager.withPinnedKVState(
             artifact: semanticArtifact,
             bundleURL: bundleURL,
@@ -299,27 +346,40 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
 
             if prewarmEnabled {
                 let estimatedLen = max(segment.phoneIDs.count * 2, segment.phoneIDs.count)
-                if let predictedPrior = priorBuckets.predictBucket(forEstimatedLength: estimatedLen) {
-                    _ = try? memoryManager.prewarmBucketIfPermitted(
-                        stageID: acousticPriorStageID,
-                        artifact: acousticArtifact,
-                        bundleURL: bundleURL,
-                        functionName: predictedPrior.functionName,
-                        computeUnits: acousticArtifact.computeUnits,
-                        backend: backend,
-                        estimatedBytes: acousticArtifact.bytes
-                    )
-                }
-                if let predictedFlow = flowBuckets.predictBucket(forEstimatedLength: estimatedLen) {
-                    _ = try? memoryManager.prewarmBucketIfPermitted(
-                        stageID: acousticFlowStageID,
-                        artifact: acousticArtifact,
-                        bundleURL: bundleURL,
-                        functionName: predictedFlow.functionName,
-                        computeUnits: acousticArtifact.computeUnits,
-                        backend: backend,
-                        estimatedBytes: acousticArtifact.bytes
-                    )
+                let predictedPrior = priorBuckets.predictBucket(forEstimatedLength: estimatedLen)
+                let predictedFlow = flowBuckets.predictBucket(forEstimatedLength: estimatedLen)
+                if predictedPrior != nil || predictedFlow != nil {
+                    let cancellationToken = context.cancellationToken
+                    prewarmQueue.async { [weak self] in
+                        guard let self, !cancellationToken.isCancelled, !stagePrewarmToken.isCancelled else { return }
+                        if let predictedPrior {
+                            _ = try? MemoryBudgetManager<Backend>.withAutoreleasePool {
+                                try self.memoryManager.prewarmBucketIfPermitted(
+                                    stageID: self.acousticPriorStageID,
+                                    artifact: self.acousticArtifact,
+                                    bundleURL: self.bundleURL,
+                                    functionName: predictedPrior.functionName,
+                                    computeUnits: self.acousticArtifact.computeUnits,
+                                    backend: self.backend,
+                                    estimatedBytes: self.acousticArtifact.bytes
+                                )
+                            }
+                        }
+                        guard !cancellationToken.isCancelled, !stagePrewarmToken.isCancelled else { return }
+                        if let predictedFlow {
+                            _ = try? MemoryBudgetManager<Backend>.withAutoreleasePool {
+                                try self.memoryManager.prewarmBucketIfPermitted(
+                                    stageID: self.acousticFlowStageID,
+                                    artifact: self.acousticArtifact,
+                                    bundleURL: self.bundleURL,
+                                    functionName: predictedFlow.functionName,
+                                    computeUnits: self.acousticArtifact.computeUnits,
+                                    backend: self.backend,
+                                    estimatedBytes: self.acousticArtifact.bytes
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

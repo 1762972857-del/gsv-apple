@@ -34,11 +34,40 @@ and [schemas/export-policy-1.schema.json](schemas/export-policy-1.schema.json).
     architecture discussion, planning, global orchestration, reviewing worker
     results, and communicating with the user. **Do not personally write or
     modify code unless explicitly instructed by the user.**
-  - **Subagents / swarm workers**: Perform implementation, testing,
-    verification, and file edits, pinned by default to **`gemini-4-neon-high`**
-    (`Gemini 4 Neon (High)`) unless the user specifies another model.
+  - **Implementation / build / test subagents & swarm workers**: Perform
+    implementation, builds, tests, and file edits, pinned by default to
+    **`gemini-4-neon-high`** (`Gemini 4 Neon (High)`) unless the user specifies
+    another model.
+  - **Independent verifier / code-review subagents & swarm workers**: Pinned by
+    default to **`gemini-4-neon-xhigh`** (`Gemini 4 Neon (XHigh)`) unless the
+    user specifies another model.
 - Work in small, verifiable stages (milestones M0-M4). Each stage states what
   was run, what passed, and what remains unverified.
+
+### 1.1 Verifier review discipline
+
+- Read the round's diff and relevant architecture sections first, then trace
+  from real entrypoints down to caller-observable outcomes. Inspect only paths
+  touched by the round and follow the round's working mode; in read-only
+  review, report findings and suggestions only.
+- Audit every modified path against three mandatory pillars:
+  1. **Lifecycle**: Who creates each resource, who holds references, and when
+     is it released? Trace normal completion, failure, cancellation, and
+     resource switching. If cached, verify whether any other object still
+     retains the same resource after cache eviction.
+  2. **Inputs & capacity**: Substitute concrete numbers into the actual
+     formulas used in code for normal, exact-limit, and over-limit cases.
+     Confirm boundary outcomes are recognizable to callers (re-segmenting,
+     explicit failure, or normal completion).
+  3. **Async & performance**: Map which queue executes what, where waits occur,
+     and what work continues after cancellation. For prewarm or parallelism,
+     trace pre-TTFA work across cold start, cache hit, and misprediction.
+     Attach measured data for performance claims; when based only on source
+     inspection, state potential impact and pending measurements.
+- Before sign-off, review once from the caller's perspective. Each finding must
+  include trigger condition, observable consequence, `file:line`, and minimal
+  fix suggestion. Explicitly separate what is source-verified, test-verified,
+  and pending physical-device verification.
 
 ## 2. Immutable Base vs Pluggable Extensions
 

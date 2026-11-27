@@ -151,4 +151,12 @@ struct DemoStrings: Sendable {
             ja: "open_jtalk_dic_utf_8-1.11 を <bundle>/frontend/、バンドル直下、またはアプリの Documents フォルダに配置してください（user.dict は任意）。"
         )
     }
+
+    func insufficientVoiceHeadroom(voice: String, promptPhones: Int, promptCodes: Int) -> String {
+        language.pick(
+            zh: "参考音色“\(voice)”（\(promptPhones) 音素 + \(promptCodes) 语义码）超出当前 Bundle 的 prefill 或 KV 容量余量，无法生成目标文本。",
+            en: "Voice prompt '\(voice)' (\(promptPhones) phones + \(promptCodes) codes) leaves no prefill or KV generation headroom in this bundle.",
+            ja: "リファレンス音声「\(voice)」（\(promptPhones) 音素 + \(promptCodes) コード）が prefill または KV 容量上限を超過しており、生成余白がありません。"
+        )
+    }
 }

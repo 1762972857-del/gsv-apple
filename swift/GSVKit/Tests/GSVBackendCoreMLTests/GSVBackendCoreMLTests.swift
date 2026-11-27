@@ -1,6 +1,6 @@
 @preconcurrency import CoreML
 import Foundation
-import GSVBackendCoreML
+@testable import GSVBackendCoreML
 import GSVRuntime
 import XCTest
 
@@ -483,6 +483,228 @@ final class GSVBackendCoreMLTests: XCTestCase {
         XCTAssertTrue(kvState.isReleased)
         XCTAssertThrowsError(try kvState.reset())
         XCTAssertThrowsError(try fnAccum.invoke(inputs: [xIn], state: kvState, outputs: &outBuf))
+    }
+
+    #if os(macOS)
+    func testRealCoreMLStatefulWeakCacheReclamationAndPreloadedState() throws {
+        let dir = try makeTempDirectory()
+        let pkgURL = dir.appendingPathComponent("stateful_weak.mlpackage", isDirectory: true)
+        try TinyCoreMLFixtureBuilder.writeStatefulMultifunctionPackage(at: pkgURL)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        proc.arguments = ["coremlcompiler", "compile", pkgURL.path, dir.path]
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        try proc.run()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            throw XCTSkip("coremlcompiler unavailable in this environment")
+        }
+
+        let artifactDict: [String: Any] = [
+            "path": "stateful_weak.mlmodelc",
+            "format": ArtifactFormat.mlmodelc.rawValue,
+            "sha256": String(repeating: "0", count: 64),
+            "bytes": 4096,
+            "precision": WeightPrecision.fp16.rawValue,
+            "compute_units": ComputeUnitPreference.cpuOnly.rawValue,
+            "functions": ["fn_accum", "fn_scale"],
+            "state": [
+                "kv_capacity": 16,
+                "dtype": StateDType.fp16.rawValue,
+                "bytes": 1024,
+            ],
+        ]
+        let artifact = try JSONDecoder().decode(
+            VoiceBundleManifest.ArtifactSpec.self,
+            from: JSONSerialization.data(withJSONObject: artifactDict)
+        )
+
+        let policyDict: [String: Any] = [
+            "max_resident_buckets": 2,
+            "prewarm": ["enabled": false, "strategy": "none"],
+            "kv_state": ["retain_between_utterances": false],
+            "scratch_pool_max_mb": 8,
+            "pressure_response": [
+                "warning": ["cancel_prewarm", "evict_idle_buckets"],
+                "critical": [
+                    "cancel_prewarm",
+                    "evict_idle_buckets",
+                    "shrink_scratch",
+                    "release_kv_state",
+                    "release_all_models",
+                ],
+            ],
+        ]
+        let policy = try JSONDecoder().decode(
+            VoiceBundleManifest.MemoryPolicySpec.self,
+            from: JSONSerialization.data(withJSONObject: policyDict)
+        )
+
+        let localBackend = CoreMLBackend()
+        let monitor = MemoryPressureMonitor(enableSystemSource: false)
+        let memoryManager = MemoryBudgetManager<CoreMLBackend>(policy: policy, monitor: monitor)
+
+        // (a) makeState before any function is loaded frees its transient MLModel immediately,
+        // yet the returned MLState still works when passed to a loaded stateful function.
+        let preloadedState = try localBackend.makeState(artifact: artifact, bundleURL: dir, capacity: 16, dtype: .fp16)
+        XCTAssertEqual(localBackend.liveStateModelCacheCountForTesting, 0)
+        localBackend.purgeExpiredCaches()
+        XCTAssertEqual(localBackend.liveStateModelCacheCountForTesting, 0)
+
+        var xIn = try localBackend.makeTensor(shape: [1, 4], dtype: .float16)
+        var outBuf = [try localBackend.makeTensor(shape: [1, 4], dtype: .float16)]
+        var readBuf = [Float](repeating: 0, count: 4)
+        try [Float](arrayLiteral: 1, 2, 3, 4).withUnsafeBufferPointer { try localBackend.writeFloat32($0, into: &xIn) }
+
+        try autoreleasepool {
+            try memoryManager.withPinnedBucket(
+                stageID: "semantic",
+                artifact: artifact,
+                bundleURL: dir,
+                functionName: "fn_accum",
+                computeUnits: .cpuOnly,
+                backend: localBackend
+            ) { fnAccum in
+                try fnAccum.invoke(inputs: [xIn], state: preloadedState, outputs: &outBuf)
+                _ = try readBuf.withUnsafeMutableBufferPointer { try localBackend.readFloat32(from: outBuf[0], into: $0) }
+                XCTAssertEqual(readBuf, [1, 2, 3, 4])
+
+                try fnAccum.invoke(inputs: [xIn], state: preloadedState, outputs: &outBuf)
+                _ = try readBuf.withUnsafeMutableBufferPointer { try localBackend.readFloat32(from: outBuf[0], into: $0) }
+                XCTAssertEqual(readBuf, [2, 4, 6, 8])
+            }
+        }
+
+        // (b) While MemoryBudgetManager retains fn_accum, weak cache points to that resident MLModel.
+        XCTAssertTrue(memoryManager.isResident(stageID: "semantic", functionName: "fn_accum"))
+        XCTAssertEqual(localBackend.liveStateModelCacheCountForTesting, 1)
+
+        let reusedState = try localBackend.makeState(artifact: artifact, bundleURL: dir, capacity: 16, dtype: .fp16)
+        XCTAssertEqual(localBackend.liveStateModelCacheCountForTesting, 1)
+        try preloadedState.release()
+        try reusedState.release()
+
+        // Critical memory pressure with release_all_models drops all cached MLModel references to 0.
+        monitor.simulatePressure(.critical)
+        XCTAssertThrowsError(try autoreleasepool { try memoryManager.drainPendingPressure() }) { err in
+            XCTAssertEqual(err as? GSVError, .modelUnloadedOnMemoryPressure)
+        }
+        XCTAssertEqual(memoryManager.residentBucketCount(), 0)
+        XCTAssertEqual(localBackend.liveStateModelCacheCountForTesting, 0)
+        localBackend.purgeExpiredCaches()
+        XCTAssertEqual(localBackend.liveStateModelCacheCountForTesting, 0)
+    }
+    #endif
+
+    func testMetadataProtoParserOverflowSafeLengthAndSkipChecks() throws {
+        func encodeVarint(_ value: UInt64) -> [UInt8] {
+            var v = value
+            var out: [UInt8] = []
+            repeat {
+                var byte = UInt8(v & 0x7F)
+                v >>= 7
+                if v != 0 { byte |= 0x80 }
+                out.append(byte)
+            } while v != 0
+            return out
+        }
+
+        func fieldTag(field: UInt64, wire: UInt64) -> [UInt8] {
+            encodeVarint((field << 3) | wire)
+        }
+
+        func delimited(field: UInt64, payload: [UInt8]) -> [UInt8] {
+            fieldTag(field: field, wire: 2) + encodeVarint(UInt64(payload.count)) + payload
+        }
+
+        let dir = try makeTempDirectory()
+        let emptyCompiledDir = dir.appendingPathComponent("empty.mlmodelc", isDirectory: true)
+        let pkgDir = dir.appendingPathComponent("malformed.mlpackage", isDirectory: true)
+        let specDir = pkgDir.appendingPathComponent("Data/com.apple.CoreML", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyCompiledDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: specDir, withIntermediateDirectories: true)
+        let specURL = specDir.appendingPathComponent("model.mlmodel")
+
+        let overflowLengths: [UInt64] = [
+            UInt64.max,
+            UInt64(Int.max) + 1,
+            UInt64(Int.max),
+        ]
+
+        var malformedCases: [(name: String, bytes: [UInt8])] = []
+
+        for len in overflowLengths {
+            let lenBytes = encodeVarint(len)
+            // Target ModelDescription (field 2, wire 2)
+            malformedCases.append((
+                "modelDescription_len_\(len)",
+                fieldTag(field: 2, wire: 2) + lenBytes + [0x00]
+            ))
+            // Skipped delimited field (field 99, wire 2)
+            malformedCases.append((
+                "skipDelimited_len_\(len)",
+                fieldTag(field: 99, wire: 2) + lenBytes + [0x00]
+            ))
+            // Nested ModelDescription input feature (field 1, wire 2)
+            let badDescPayload = fieldTag(field: 1, wire: 2) + lenBytes
+            malformedCases.append((
+                "descriptionField_len_\(len)",
+                delimited(field: 2, payload: badDescPayload)
+            ))
+            // Nested FunctionDescription name (field 20 -> field 1, wire 2)
+            let badFnPayload = fieldTag(field: 1, wire: 2) + lenBytes
+            malformedCases.append((
+                "functionField_len_\(len)",
+                delimited(field: 2, payload: delimited(field: 20, payload: badFnPayload))
+            ))
+            // Nested FeatureDescription name (field 1 -> field 1, wire 2)
+            let badFeaturePayload = fieldTag(field: 1, wire: 2) + lenBytes
+            malformedCases.append((
+                "featureName_len_\(len)",
+                delimited(field: 2, payload: delimited(field: 1, payload: badFeaturePayload))
+            ))
+        }
+
+        // Truncated 64-bit (wire 1) and 32-bit (wire 5) skipped fields
+        malformedCases.append(("skipWire1_truncated", fieldTag(field: 5, wire: 1) + [1, 2, 3, 4]))
+        malformedCases.append(("skipWire5_truncated", fieldTag(field: 5, wire: 5) + [1, 2]))
+        // Overlong 10th-byte varint (> 0x01 at shift 63)
+        malformedCases.append((
+            "overlongVarint_10thByte",
+            fieldTag(field: 2, wire: 2) + [UInt8](repeating: 0x80, count: 9) + [0x02]
+        ))
+
+        for testCase in malformedCases {
+            try Data(testCase.bytes).write(to: specURL)
+            XCTAssertThrowsError(
+                try CoreMLMetadataParser.parse(
+                    compiledModelURL: emptyCompiledDir,
+                    sourcePackageURL: pkgDir,
+                    requestedFunctionName: "main"
+                ),
+                "Case '\(testCase.name)' should fail cleanly"
+            ) { err in
+                guard case GSVError.backendFailure = err else {
+                    XCTFail("Case '\(testCase.name)' expected GSVError.backendFailure, got \(err)")
+                    return
+                }
+            }
+            XCTAssertThrowsError(
+                try CoreMLMetadataParser.parseDefaultStateSchema(
+                    compiledModelURL: emptyCompiledDir,
+                    sourcePackageURL: pkgDir,
+                    preferredFunctionName: "main"
+                ),
+                "State schema case '\(testCase.name)' should fail cleanly"
+            ) { err in
+                guard case GSVError.backendFailure = err else {
+                    XCTFail("State schema case '\(testCase.name)' expected GSVError.backendFailure, got \(err)")
+                    return
+                }
+            }
+        }
     }
 
     func testOptionalRealBundleSmoke() throws {

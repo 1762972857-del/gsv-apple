@@ -11,10 +11,20 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
     public static var backendID: BackendID { .coreml }
     public static var capabilities: BackendCapabilities { [.statefulKV, .multifunction, .outputBackings] }
 
+    private final class WeakStateModelEntry: @unchecked Sendable {
+        weak var model: MLModel?
+        let stateNames: [String]
+
+        init(model: MLModel, stateNames: [String]) {
+            self.model = model
+            self.stateNames = stateNames
+        }
+    }
+
     private struct CacheState {
         var compiledPackages: [String: URL] = [:]
         var ownedTempDirectories: [URL] = []
-        var stateModels: [String: (model: MLModel, stateNames: [String])] = [:]
+        var stateModels: [String: WeakStateModelEntry] = [:]
     }
 
     private let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
@@ -26,6 +36,18 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
         let fm = FileManager.default
         for dir in dirs {
             try? fm.removeItem(at: dir)
+        }
+    }
+
+    public func purgeExpiredCaches() {
+        cacheLock.withLock { state in
+            Self.pruneDeadStateModelsLocked(&state)
+        }
+    }
+
+    internal var liveStateModelCacheCountForTesting: Int {
+        cacheLock.withLock { state in
+            state.stateModels.values.reduce(0) { $0 + ($1.model != nil ? 1 : 0) }
         }
     }
 
@@ -63,7 +85,9 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
 
         let model: MLModel
         do {
-            model = try MLModel(contentsOf: resolved.compiledURL, configuration: config)
+            model = try autoreleasepool {
+                try MLModel(contentsOf: resolved.compiledURL, configuration: config)
+            }
         } catch {
             throw GSVError.backendFailure(
                 "Failed to load Core ML model '\(artifact.path)' function '\(functionName)': \(error.localizedDescription)"
@@ -72,11 +96,15 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
 
         try validateDescription(model.modelDescription, against: schema, functionName: functionName)
 
-        if !schema.stateNames.isEmpty {
+        if !schema.stateNames.isEmpty || (artifact.state != nil && !model.modelDescription.stateDescriptionsByName.isEmpty) {
+            let stateNames = schema.stateNames.isEmpty
+                ? model.modelDescription.stateDescriptionsByName.keys.sorted()
+                : schema.stateNames
             let cacheKey = resolved.compiledURL.standardizedFileURL.path
             cacheLock.withLock { state in
-                if state.stateModels[cacheKey] == nil {
-                    state.stateModels[cacheKey] = (model, schema.stateNames)
+                Self.pruneDeadStateModelsLocked(&state)
+                if state.stateModels[cacheKey]?.model == nil {
+                    state.stateModels[cacheKey] = WeakStateModelEntry(model: model, stateNames: stateNames)
                 }
             }
         }
@@ -101,11 +129,20 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
         let resolved = try resolveCompiledArtifactURL(artifact: artifact, bundleURL: bundleURL)
         let cacheKey = resolved.compiledURL.standardizedFileURL.path
 
-        let cached: (model: MLModel, stateNames: [String])? = cacheLock.withLock { $0.stateModels[cacheKey] }
-        let entry: (model: MLModel, stateNames: [String])
+        let cached: (model: MLModel, stateNames: [String])? = cacheLock.withLock { state in
+            Self.pruneDeadStateModelsLocked(&state)
+            guard let entry = state.stateModels[cacheKey], let liveModel = entry.model else {
+                return nil
+            }
+            return (liveModel, entry.stateNames)
+        }
         if let cached {
-            entry = cached
-        } else {
+            let mlState = autoreleasepool { cached.model.makeState() }
+            return CoreMLKVState(mlState: mlState, capacity: capacity, stateNames: cached.stateNames)
+        }
+
+        // Transient load inside autoreleasepool so ARC frees MLModel immediately when no function retains it.
+        return try autoreleasepool {
             let preferredFn = artifact.functions?.contains("step") == true ? "step" : artifact.functions?.first
             let stateInfo = try CoreMLMetadataParser.parseDefaultStateSchema(
                 compiledModelURL: resolved.compiledURL,
@@ -130,17 +167,17 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
             for name in stateNames where !descStateKeys.contains(name) {
                 throw GSVError.backendFailure("Core ML state '\(name)' missing from model description in '\(artifact.path)'")
             }
-            entry = cacheLock.withLock { state in
-                if let existing = state.stateModels[cacheKey] {
-                    return existing
+            let selected: (model: MLModel, stateNames: [String]) = cacheLock.withLock { state in
+                Self.pruneDeadStateModelsLocked(&state)
+                if let existing = state.stateModels[cacheKey], let liveModel = existing.model {
+                    return (liveModel, existing.stateNames)
                 }
-                state.stateModels[cacheKey] = (model, stateNames)
+                state.stateModels[cacheKey] = WeakStateModelEntry(model: model, stateNames: stateNames)
                 return (model, stateNames)
             }
+            let mlState = selected.model.makeState()
+            return CoreMLKVState(mlState: mlState, capacity: capacity, stateNames: selected.stateNames)
         }
-
-        let mlState = entry.model.makeState()
-        return CoreMLKVState(mlState: mlState, capacity: capacity, stateNames: entry.stateNames)
     }
 
     public func makeTensor(shape: [Int], dtype: TensorDType) throws -> CoreMLTensor {
@@ -310,5 +347,9 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
                 "State schema mismatch for '\(functionName)': metadata=\(schema.stateNames), modelDescription=\(modelStates.sorted())"
             )
         }
+    }
+
+    private static func pruneDeadStateModelsLocked(_ state: inout CacheState) {
+        state.stateModels = state.stateModels.filter { $0.value.model != nil }
     }
 }

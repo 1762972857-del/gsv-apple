@@ -251,11 +251,7 @@ public enum CoreMLMetadataParser {
                 let field = tag >> 3
                 let wire = tag & 0x07
                 if field == 2 && wire == 2 {
-                    let length = Int(try readVarint(bytes, &idx))
-                    guard idx + length <= bytes.count else {
-                        throw GSVError.backendFailure("Truncated Core ML ModelDescription protobuf")
-                    }
-                    let slice = UnsafeBufferPointer(rebasing: bytes[idx..<(idx + length)])
+                    let slice = try readLengthDelimitedSlice(bytes, &idx, context: "Core ML ModelDescription protobuf")
                     return try parseDescriptionMessage(slice)
                 }
                 try skipField(bytes, &idx, wireType: wire)
@@ -275,12 +271,7 @@ public enum CoreMLMetadataParser {
                 try skipField(bytes, &idx, wireType: wire)
                 continue
             }
-            let length = Int(try readVarint(bytes, &idx))
-            guard idx + length <= bytes.count else {
-                throw GSVError.backendFailure("Truncated field in Core ML ModelDescription")
-            }
-            let slice = UnsafeBufferPointer(rebasing: bytes[idx..<(idx + length)])
-            idx += length
+            let slice = try readLengthDelimitedSlice(bytes, &idx, context: "field in Core ML ModelDescription")
 
             switch field {
             case 1:
@@ -311,12 +302,7 @@ public enum CoreMLMetadataParser {
                 try skipField(bytes, &idx, wireType: wire)
                 continue
             }
-            let length = Int(try readVarint(bytes, &idx))
-            guard idx + length <= bytes.count else {
-                throw GSVError.backendFailure("Truncated field in Core ML FunctionDescription")
-            }
-            let slice = UnsafeBufferPointer(rebasing: bytes[idx..<(idx + length)])
-            idx += length
+            let slice = try readLengthDelimitedSlice(bytes, &idx, context: "field in Core ML FunctionDescription")
 
             switch field {
             case 1:
@@ -341,16 +327,28 @@ public enum CoreMLMetadataParser {
             let field = tag >> 3
             let wire = tag & 0x07
             if field == 1 && wire == 2 {
-                let length = Int(try readVarint(bytes, &idx))
-                guard idx + length <= bytes.count else {
-                    throw GSVError.backendFailure("Truncated FeatureDescription name")
-                }
-                let slice = UnsafeBufferPointer(rebasing: bytes[idx..<(idx + length)])
+                let slice = try readLengthDelimitedSlice(bytes, &idx, context: "FeatureDescription name")
                 return String(decoding: slice, as: UTF8.self)
             }
             try skipField(bytes, &idx, wireType: wire)
         }
         return nil
+    }
+
+    private static func readLengthDelimitedSlice(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        _ idx: inout Int,
+        context: String
+    ) throws -> UnsafeBufferPointer<UInt8> {
+        let rawLen = try readVarint(bytes, &idx)
+        let remaining = bytes.count - idx
+        guard remaining >= 0, rawLen <= UInt64(remaining) else {
+            throw GSVError.backendFailure("Truncated \(context)")
+        }
+        let length = Int(rawLen)
+        let slice = UnsafeBufferPointer(rebasing: bytes[idx..<(idx + length)])
+        idx += length
+        return slice
     }
 
     private static func readVarint(_ bytes: UnsafeBufferPointer<UInt8>, _ idx: inout Int) throws -> UInt64 {
@@ -359,6 +357,9 @@ public enum CoreMLMetadataParser {
         while idx < bytes.count {
             let b = bytes[idx]
             idx += 1
+            if shift == 63 && b > 0x01 {
+                throw GSVError.backendFailure("Malformed varint in Core ML protobuf")
+            }
             result |= UInt64(b & 0x7F) << shift
             if (b & 0x80) == 0 { return result }
             shift += 7
@@ -374,14 +375,17 @@ public enum CoreMLMetadataParser {
         case 0:
             _ = try readVarint(bytes, &idx)
         case 1:
-            guard idx + 8 <= bytes.count else { throw GSVError.backendFailure("Truncated 64-bit protobuf field") }
+            guard bytes.count - idx >= 8 else { throw GSVError.backendFailure("Truncated 64-bit protobuf field") }
             idx += 8
         case 2:
-            let len = Int(try readVarint(bytes, &idx))
-            guard idx + len <= bytes.count else { throw GSVError.backendFailure("Truncated delimited protobuf field") }
-            idx += len
+            let rawLen = try readVarint(bytes, &idx)
+            let remaining = bytes.count - idx
+            guard remaining >= 0, rawLen <= UInt64(remaining) else {
+                throw GSVError.backendFailure("Truncated delimited protobuf field")
+            }
+            idx += Int(rawLen)
         case 5:
-            guard idx + 4 <= bytes.count else { throw GSVError.backendFailure("Truncated 32-bit protobuf field") }
+            guard bytes.count - idx >= 4 else { throw GSVError.backendFailure("Truncated 32-bit protobuf field") }
             idx += 4
         default:
             throw GSVError.backendFailure("Unsupported protobuf wire type \(wireType)")
