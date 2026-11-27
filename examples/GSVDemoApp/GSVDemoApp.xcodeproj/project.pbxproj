@@ -1,0 +1,310 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		B10000000000000000000001 /* GSVDemoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000001 /* GSVDemoApp.swift */; };
+		B10000000000000000000002 /* ASCIIArtBackgroundView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000002 /* ASCIIArtBackgroundView.swift */; };
+		B10000000000000000000003 /* LiquidGlassCompat.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000003 /* LiquidGlassCompat.swift */; };
+		B10000000000000000000004 /* MemoryTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000004 /* MemoryTelemetry.swift */; };
+		B10000000000000000000005 /* DemoLocalization.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000005 /* DemoLocalization.swift */; };
+		B10000000000000000000006 /* CuratedTestCases.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000006 /* CuratedTestCases.swift */; };
+		B10000000000000000000007 /* DemoSpeechViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000007 /* DemoSpeechViewModel.swift */; };
+		B10000000000000000000008 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000008 /* ContentView.swift */; };
+		B10000000000000000000009 /* SpeechControlSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000009 /* SpeechControlSheetView.swift */; };
+		B10000000000000000000021 /* GSVKit in Frameworks */ = {isa = PBXBuildFile; productRef = B12000000000000000000001 /* GSVKit */; };
+		B10000000000000000000022 /* GSVBackendCoreML in Frameworks */ = {isa = PBXBuildFile; productRef = B12000000000000000000002 /* GSVBackendCoreML */; };
+		B10000000000000000000023 /* GSVFamilyVITS in Frameworks */ = {isa = PBXBuildFile; productRef = B12000000000000000000003 /* GSVFamilyVITS */; };
+		B10000000000000000000024 /* GSVFrontendJA in Frameworks */ = {isa = PBXBuildFile; productRef = B12000000000000000000004 /* GSVFrontendJA */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		B20000000000000000000001 /* GSVDemoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GSVDemoApp.swift; sourceTree = "<group>"; };
+		B20000000000000000000002 /* ASCIIArtBackgroundView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ASCIIArtBackgroundView.swift; sourceTree = "<group>"; };
+		B20000000000000000000003 /* LiquidGlassCompat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassCompat.swift; sourceTree = "<group>"; };
+		B20000000000000000000004 /* MemoryTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryTelemetry.swift; sourceTree = "<group>"; };
+		B20000000000000000000005 /* DemoLocalization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoLocalization.swift; sourceTree = "<group>"; };
+		B20000000000000000000006 /* CuratedTestCases.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CuratedTestCases.swift; sourceTree = "<group>"; };
+		B20000000000000000000007 /* DemoSpeechViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoSpeechViewModel.swift; sourceTree = "<group>"; };
+		B20000000000000000000008 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		B20000000000000000000009 /* SpeechControlSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechControlSheetView.swift; sourceTree = "<group>"; };
+		B20000000000000000000010 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B20000000000000000000099 /* GSVDemoApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = GSVDemoApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		B30000000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000000000000000000021 /* GSVKit in Frameworks */,
+				B10000000000000000000022 /* GSVBackendCoreML in Frameworks */,
+				B10000000000000000000023 /* GSVFamilyVITS in Frameworks */,
+				B10000000000000000000024 /* GSVFrontendJA in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		B40000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				B40000000000000000000003 /* Sources */,
+				B20000000000000000000010 /* Info.plist */,
+				B40000000000000000000002 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B40000000000000000000002 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B20000000000000000000099 /* GSVDemoApp.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		B40000000000000000000003 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				B20000000000000000000001 /* GSVDemoApp.swift */,
+				B20000000000000000000002 /* ASCIIArtBackgroundView.swift */,
+				B20000000000000000000003 /* LiquidGlassCompat.swift */,
+				B20000000000000000000004 /* MemoryTelemetry.swift */,
+				B20000000000000000000005 /* DemoLocalization.swift */,
+				B20000000000000000000006 /* CuratedTestCases.swift */,
+				B20000000000000000000007 /* DemoSpeechViewModel.swift */,
+				B20000000000000000000008 /* ContentView.swift */,
+				B20000000000000000000009 /* SpeechControlSheetView.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		B50000000000000000000001 /* GSVDemoApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B80000000000000000000002 /* Build configuration list for PBXNativeTarget "GSVDemoApp" */;
+			buildPhases = (
+				B60000000000000000000001 /* Sources */,
+				B30000000000000000000001 /* Frameworks */,
+				B60000000000000000000002 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = GSVDemoApp;
+			packageProductDependencies = (
+				B12000000000000000000001 /* GSVKit */,
+				B12000000000000000000002 /* GSVBackendCoreML */,
+				B12000000000000000000003 /* GSVFamilyVITS */,
+				B12000000000000000000004 /* GSVFrontendJA */,
+			);
+			productName = GSVDemoApp;
+			productReference = B20000000000000000000099 /* GSVDemoApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		B70000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 2710;
+				TargetAttributes = {
+					B50000000000000000000001 = {
+						CreatedOnToolsVersion = 27.2;
+					};
+				};
+			};
+			buildConfigurationList = B80000000000000000000001 /* Build configuration list for PBXProject "GSVDemoApp" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+				"zh-Hans",
+				ja,
+			);
+			mainGroup = B40000000000000000000001;
+			packageReferences = (
+				B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */,
+			);
+			productRefGroup = B40000000000000000000002 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				B50000000000000000000001 /* GSVDemoApp */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		B60000000000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		B60000000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000000000000000000001 /* GSVDemoApp.swift in Sources */,
+				B10000000000000000000002 /* ASCIIArtBackgroundView.swift in Sources */,
+				B10000000000000000000003 /* LiquidGlassCompat.swift in Sources */,
+				B10000000000000000000004 /* MemoryTelemetry.swift in Sources */,
+				B10000000000000000000005 /* DemoLocalization.swift in Sources */,
+				B10000000000000000000006 /* CuratedTestCases.swift in Sources */,
+				B10000000000000000000007 /* DemoSpeechViewModel.swift in Sources */,
+				B10000000000000000000008 /* ContentView.swift in Sources */,
+				B10000000000000000000009 /* SpeechControlSheetView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		B90000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		B90000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		B90000000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "GSV Demo";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.gsvapple.demoapp;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		B90000000000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "GSV Demo";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = org.gsvapple.demoapp;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		B80000000000000000000001 /* Build configuration list for PBXProject "GSVDemoApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B90000000000000000000001 /* Debug */,
+				B90000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B80000000000000000000002 /* Build configuration list for PBXNativeTarget "GSVDemoApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B90000000000000000000003 /* Debug */,
+				B90000000000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../swift/GSVKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		B12000000000000000000001 /* GSVKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */;
+			productName = GSVKit;
+		};
+		B12000000000000000000002 /* GSVBackendCoreML */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */;
+			productName = GSVBackendCoreML;
+		};
+		B12000000000000000000003 /* GSVFamilyVITS */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */;
+			productName = GSVFamilyVITS;
+		};
+		B12000000000000000000004 /* GSVFrontendJA */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */;
+			productName = GSVFrontendJA;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = B70000000000000000000001 /* Project object */;
+}
