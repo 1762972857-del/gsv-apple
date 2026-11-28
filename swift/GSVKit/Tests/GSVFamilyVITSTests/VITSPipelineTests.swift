@@ -1032,4 +1032,466 @@ final class VITSPipelineTests: XCTestCase {
             260
         )
     }
+
+    func testColdStartLoadsSemanticStepOnceBeforeMakeState() async throws {
+        let (bundleURL, manifest) = try MockBundleGenerator.createTemporaryVITSBundle(
+            maxResidentBuckets: 2,
+            prewarmEnabled: false,
+            retainKVState: true
+        )
+        tempDirs.append(bundleURL)
+
+        let backend = VITSMockBackend(targetSemanticTokens: 16, interChannels: 16)
+        let frontend = MockTextFrontend(phonesPerSegment: 10)
+        let pipeline = try VITSPipeline(
+            manifest: manifest,
+            bundleURL: bundleURL,
+            backend: backend,
+            frontend: frontend
+        )
+        let worker = SerialSynthesisWorker(pipeline: pipeline)
+        _ = try await worker.synthesize(text: "cold start order", seed: 101, noiseSeed: 102) { _ in }
+
+        let telemetry = backend.telemetrySnapshot()
+        XCTAssertEqual(
+            telemetry.loadedFunctions.filter { $0 == "step" }.count,
+            1,
+            "semantic/step must be loaded exactly once on cold start"
+        )
+        let stepLoadIdx = try XCTUnwrap(telemetry.lifecycleEvents.firstIndex(of: "load:step"))
+        let makeStateIdx = try XCTUnwrap(telemetry.lifecycleEvents.firstIndex(of: "makeState"))
+        XCTAssertLessThan(
+            stepLoadIdx,
+            makeStateIdx,
+            "semantic/step must load BEFORE makeState so CoreMLBackend reuses the cached MLModel instead of double-loading"
+        )
+    }
+
+    func testSafeMaxTargetPhonesFourWallSpecTable() throws {
+        let (bundleURL, _) = try MockBundleGenerator.createTemporaryVITSBundle(prewarmEnabled: false)
+        tempDirs.append(bundleURL)
+        let manifestURL = bundleURL.appendingPathComponent("bundle_manifest.json")
+        var json = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any]
+        )
+
+        var artifacts = try XCTUnwrap(json["artifacts"] as? [String: Any])
+        var semanticArt = try XCTUnwrap(artifacts["semantic"] as? [String: Any])
+        semanticArt["functions"] = ["prefill_256", "prefill_384", "prefill_512", "prefill_640", "step"]
+        var stateSpec = try XCTUnwrap(semanticArt["state"] as? [String: Any])
+        stateSpec["kv_capacity"] = 1024
+        semanticArt["state"] = stateSpec
+        artifacts["semantic"] = semanticArt
+
+        var acousticArt = try XCTUnwrap(artifacts["acoustic"] as? [String: Any])
+        acousticArt["functions"] = [
+            "prior_96", "prior_128", "prior_192", "prior_256", "prior_384", "prior_512",
+            "flow_96", "flow_128", "flow_192", "flow_256", "flow_384", "flow_512",
+        ]
+        artifacts["acoustic"] = acousticArt
+        json["artifacts"] = artifacts
+
+        var pipelineJSON = try XCTUnwrap(json["pipeline"] as? [String: Any])
+        var semPipe = try XCTUnwrap(pipelineJSON["semantic"] as? [String: Any])
+        semPipe["prefill_buckets"] = [256, 384, 512, 640]
+        semPipe["max_new_tokens"] = 1000
+        pipelineJSON["semantic"] = semPipe
+        var acPipe = try XCTUnwrap(pipelineJSON["acoustic"] as? [String: Any])
+        acPipe["buckets"] = [96, 128, 192, 256, 384, 512]
+        pipelineJSON["acoustic"] = acPipe
+        json["pipeline"] = pipelineJSON
+
+        var resolved = try XCTUnwrap(json["resolved_policy"] as? [String: Any])
+        var buckets = try XCTUnwrap(resolved["buckets"] as? [String: Any])
+        buckets["semantic_prefill"] = [256, 384, 512, 640]
+        buckets["acoustic"] = [96, 128, 192, 256, 384, 512]
+        resolved["buckets"] = buckets
+        json["resolved_policy"] = resolved
+
+        try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]).write(to: manifestURL)
+        let manifest = try VoiceBundleManifest.load(from: manifestURL)
+
+        typealias Pipeline = VITSPipeline<VITSMockBackend, MockTextFrontend>
+        XCTAssertEqual(Pipeline.defaultMaxTokensPerPhone, 2.5)
+        XCTAssertEqual(Pipeline.minimumSafeTargetPhones, 16)
+
+        // R = 85 + 190 = 275 -> wallAcoustic = floor(512 / 2.5) = 204
+        XCTAssertEqual(Pipeline.safeMaxTargetPhones(manifest: manifest, promptPhoneCount: 85, promptCodeCount: 190), 204)
+        // R = 160 + 290 = 450 -> wallKV = floor((1024 - 450) / 3.5) = 164
+        XCTAssertEqual(Pipeline.safeMaxTargetPhones(manifest: manifest, promptPhoneCount: 160, promptCodeCount: 290), 164)
+        // R = 230 + 400 = 630 -> wallPrefill = 640 - 630 = 10 (< minimumSafeTargetPhones 16)
+        let lowHeadroom = Pipeline.safeMaxTargetPhones(manifest: manifest, promptPhoneCount: 230, promptCodeCount: 400)
+        XCTAssertEqual(lowHeadroom, 10)
+        XCTAssertLessThan(lowHeadroom, Pipeline.minimumSafeTargetPhones)
+
+        // Instance method parity & invalid alpha guard
+        let pipeline = try Pipeline(
+            manifest: manifest,
+            bundleURL: bundleURL,
+            backend: VITSMockBackend(),
+            frontend: MockTextFrontend(phonesPerSegment: 8)
+        )
+        XCTAssertEqual(pipeline.safeMaxTargetPhones(promptPhoneCount: 85, promptCodeCount: 190), 204)
+        XCTAssertEqual(pipeline.safeMaxTargetPhones(promptPhoneCount: 160, promptCodeCount: 290), 164)
+        XCTAssertEqual(pipeline.safeMaxTargetPhones(promptPhoneCount: 230, promptCodeCount: 400), 10)
+        XCTAssertEqual(pipeline.safeMaxTargetPhones(promptPhoneCount: 85, promptCodeCount: 190, maxTokensPerPhone: 0.0), 0)
+        XCTAssertEqual(pipeline.safeMaxTargetPhones(promptPhoneCount: 85, promptCodeCount: 190, maxTokensPerPhone: -1.0), 0)
+        XCTAssertEqual(pipeline.safeMaxTargetPhones(promptPhoneCount: 85, promptCodeCount: 190, maxTokensPerPhone: .nan), 0)
+
+        // wallMaxNew binding when max_new_tokens is small (200 / 2.5 = 80)
+        semPipe["max_new_tokens"] = 200
+        pipelineJSON["semantic"] = semPipe
+        json["pipeline"] = pipelineJSON
+        try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]).write(to: manifestURL)
+        let maxNewManifest = try VoiceBundleManifest.load(from: manifestURL)
+        XCTAssertEqual(Pipeline.safeMaxTargetPhones(manifest: maxNewManifest, promptPhoneCount: 85, promptCodeCount: 190), 80)
+    }
+
+    func testTruncationObservabilityWhenMaxStepsExhaustedWithoutEOS() async throws {
+        // Default mock bundle has max_new_tokens = 64.
+        let (bundleURL, manifest) = try MockBundleGenerator.createTemporaryVITSBundle(prewarmEnabled: false)
+        tempDirs.append(bundleURL)
+
+        // 1. Mock GPT never emits EOS (targetSemanticTokens >> max_new_tokens=64) -> truncatedSegmentCount == 1.
+        do {
+            let backend = VITSMockBackend(targetSemanticTokens: 10_000, interChannels: 16)
+            let frontend = MockTextFrontend(phonesPerSegment: 8)
+            let pipeline = try VITSPipeline(
+                manifest: manifest,
+                bundleURL: bundleURL,
+                backend: backend,
+                frontend: frontend
+            )
+            let worker = SerialSynthesisWorker(pipeline: pipeline)
+            let result = try await worker.synthesize(text: "never stops", seed: 201, noiseSeed: 202) { _ in }
+            XCTAssertEqual(result.segmentCount, 1)
+            XCTAssertEqual(result.truncatedSegmentCount, 1)
+            XCTAssertTrue(result.hitMaxStepsWithoutEOS)
+        }
+
+        // 2. Normal EOS before maxSteps -> truncatedSegmentCount == 0 & hitMaxStepsWithoutEOS == false.
+        do {
+            let backend = VITSMockBackend(targetSemanticTokens: 16, interChannels: 16)
+            let frontend = MockTextFrontend(phonesPerSegment: 8)
+            let pipeline = try VITSPipeline(
+                manifest: manifest,
+                bundleURL: bundleURL,
+                backend: backend,
+                frontend: frontend
+            )
+            let worker = SerialSynthesisWorker(pipeline: pipeline)
+            let result = try await worker.synthesize(text: "normal eos", seed: 203, noiseSeed: 204) { _ in }
+            XCTAssertEqual(result.segmentCount, 1)
+            XCTAssertEqual(result.truncatedSegmentCount, 0)
+            XCTAssertFalse(result.hitMaxStepsWithoutEOS)
+        }
+    }
+
+    func testTwoTierResidencySoftBucketsVsFullUnload() async throws {
+        let (bundleURL, manifest) = try MockBundleGenerator.createTemporaryVITSBundle(
+            maxResidentBuckets: 4,
+            prewarmEnabled: false,
+            retainKVState: true
+        )
+        tempDirs.append(bundleURL)
+
+        let backend = VITSMockBackend(targetSemanticTokens: 16, interChannels: 16)
+        let frontend = MockTextFrontend(phonesPerSegment: 10)
+        let memoryManager = MemoryBudgetManager<VITSMockBackend>(
+            policy: manifest.memoryPolicy,
+            monitor: MemoryPressureMonitor(enableSystemSource: false)
+        )
+        let pipeline = try VITSPipeline(
+            manifest: manifest,
+            bundleURL: bundleURL,
+            backend: backend,
+            frontend: frontend,
+            memoryManager: memoryManager
+        )
+        let worker = SerialSynthesisWorker(pipeline: pipeline)
+
+        _ = try await worker.synthesize(text: "two tier residency", seed: 301, noiseSeed: 302) { _ in }
+
+        // All 5 stages should be resident after synthesis (maxResidentBuckets == 4 covers 3 bucketed + 2 pinnedBase).
+        XCTAssertTrue(memoryManager.isResident(stageID: "semantic_step", functionName: "step"))
+        XCTAssertTrue(memoryManager.isResident(stageID: "vocoder", functionName: "vocoder"))
+        XCTAssertTrue(memoryManager.isResident(stageID: "semantic_prefill", functionName: "prefill_256"))
+        XCTAssertTrue(memoryManager.isResident(stageID: "acoustic_prior", functionName: "prior_96"))
+        XCTAssertTrue(memoryManager.isResident(stageID: "acoustic_flow", functionName: "flow_96"))
+        XCTAssertEqual(backend.telemetrySnapshot().stateReleaseCount, 0)
+
+        // Soft idle eviction: pinnedBase (semantic_step, vocoder) remain resident; bucketed stages and KV state are evicted.
+        await worker.evictIdleCaches(level: .softBuckets(releaseKVState: true))
+        XCTAssertTrue(memoryManager.isResident(stageID: "semantic_step", functionName: "step"))
+        XCTAssertTrue(memoryManager.isResident(stageID: "vocoder", functionName: "vocoder"))
+        XCTAssertFalse(memoryManager.isResident(stageID: "semantic_prefill", functionName: "prefill_256"))
+        XCTAssertFalse(memoryManager.isResident(stageID: "acoustic_prior", functionName: "prior_96"))
+        XCTAssertFalse(memoryManager.isResident(stageID: "acoustic_flow", functionName: "flow_96"))
+        XCTAssertEqual(backend.telemetrySnapshot().stateReleaseCount, 1)
+
+        // Full unload: all 5 stages (including pinnedBase) are evicted.
+        await worker.evictIdleCaches(level: .fullUnload)
+        XCTAssertFalse(memoryManager.isResident(stageID: "semantic_step", functionName: "step"))
+        XCTAssertFalse(memoryManager.isResident(stageID: "vocoder", functionName: "vocoder"))
+        XCTAssertFalse(memoryManager.isResident(stageID: "semantic_prefill", functionName: "prefill_256"))
+        XCTAssertFalse(memoryManager.isResident(stageID: "acoustic_prior", functionName: "prior_96"))
+        XCTAssertFalse(memoryManager.isResident(stageID: "acoustic_flow", functionName: "flow_96"))
+        XCTAssertEqual(memoryManager.residentBucketCount(), 0)
+    }
+
+    func testInFlightPrewarmCommitsDuringAcousticStageAndDiscardsAfterSegmentReturn() throws {
+        final class LoadInterceptBackend: InferenceBackend, @unchecked Sendable {
+            typealias Tensor = VITSMockTensor
+            typealias State = VITSMockKVState
+            typealias Function = VITSMockFunction
+
+            static var backendID: BackendID { .coreml }
+            static var capabilities: BackendCapabilities { [.statefulKV, .multifunction, .outputBackings] }
+
+            let inner: VITSMockBackend
+            let onLoadHook: @Sendable (String) -> Void
+
+            init(inner: VITSMockBackend, onLoadHook: @escaping @Sendable (String) -> Void) {
+                self.inner = inner
+                self.onLoadHook = onLoadHook
+            }
+
+            func loadFunction(
+                artifact: VoiceBundleManifest.ArtifactSpec,
+                bundleURL: URL,
+                functionName: String,
+                computeUnits: ComputeUnitPreference
+            ) throws -> VITSMockFunction {
+                onLoadHook(functionName)
+                return try inner.loadFunction(
+                    artifact: artifact,
+                    bundleURL: bundleURL,
+                    functionName: functionName,
+                    computeUnits: computeUnits
+                )
+            }
+
+            func makeState(
+                artifact: VoiceBundleManifest.ArtifactSpec,
+                bundleURL: URL,
+                capacity: Int,
+                dtype: StateDType
+            ) throws -> VITSMockKVState {
+                try inner.makeState(artifact: artifact, bundleURL: bundleURL, capacity: capacity, dtype: dtype)
+            }
+
+            func makeTensor(shape: [Int], dtype: TensorDType) throws -> VITSMockTensor {
+                try inner.makeTensor(shape: shape, dtype: dtype)
+            }
+
+            func makeTensorWrappingHostBuffer(
+                shape: [Int],
+                dtype: TensorDType,
+                baseAddress: UnsafeMutableRawPointer,
+                byteCount: Int
+            ) throws -> VITSMockTensor {
+                try inner.makeTensorWrappingHostBuffer(
+                    shape: shape,
+                    dtype: dtype,
+                    baseAddress: baseAddress,
+                    byteCount: byteCount
+                )
+            }
+
+            func writeInt32(_ source: UnsafeBufferPointer<Int32>, into tensor: inout VITSMockTensor) throws {
+                try inner.writeInt32(source, into: &tensor)
+            }
+
+            func writeFloat32(_ source: UnsafeBufferPointer<Float>, into tensor: inout VITSMockTensor) throws {
+                try inner.writeFloat32(source, into: &tensor)
+            }
+
+            func readFloat32(from tensor: VITSMockTensor, into destination: UnsafeMutableBufferPointer<Float>) throws -> Int {
+                try inner.readFloat32(from: tensor, into: destination)
+            }
+
+            func copyFrameWindow(
+                from source: VITSMockTensor,
+                axis: Int,
+                startFrame: Int,
+                frameCount: Int,
+                into destination: inout VITSMockTensor
+            ) throws {
+                try inner.copyFrameWindow(
+                    from: source,
+                    axis: axis,
+                    startFrame: startFrame,
+                    frameCount: frameCount,
+                    into: &destination
+                )
+            }
+        }
+
+        // Part A: flow_96 prewarm starts during runSemanticStage, stays in-flight across runSemanticStage exit,
+        // and finishes during runAcousticStage's prior_96 invoke -> commits cleanly with flow_96 loadCount == 1.
+        do {
+            let (bundleURL, manifest) = try MockBundleGenerator.createTemporaryVITSBundle(
+                maxResidentBuckets: 2,
+                prewarmEnabled: true,
+                prewarmMinAvailableMB: 1
+            )
+            tempDirs.append(bundleURL)
+
+            let enteredFlowPrewarm = DispatchSemaphore(value: 0)
+            let releaseFlowPrewarm = DispatchSemaphore(value: 0)
+            final class PipelineBox: @unchecked Sendable {
+                weak var pipeline: VITSPipeline<LoadInterceptBackend, MockTextFrontend>?
+            }
+            let box = PipelineBox()
+            let flowWaitEntered = OSAllocatedUnfairLock(initialState: false)
+
+            let inner = VITSMockBackend(
+                targetSemanticTokens: 12,
+                interChannels: 16,
+                onStepHook: { stepIdx in
+                    if stepIdx == 1 {
+                        // Ensure prewarmQueue has already entered flow_96 load before runSemanticStage exits.
+                        _ = enteredFlowPrewarm.wait(timeout: .now() + 5.0)
+                    }
+                },
+                onPriorInvokeHook: {
+                    // Release flow_96 during runAcousticStage (after runSemanticStage has returned)
+                    // and wait for prewarmQueue so commit completes before runAcousticStage pins flow_96.
+                    releaseFlowPrewarm.signal()
+                    box.pipeline?.drainBackgroundWork()
+                }
+            )
+            let backend = LoadInterceptBackend(inner: inner) { fnName in
+                if fnName == "flow_96" {
+                    let shouldBlock = flowWaitEntered.withLock { entered -> Bool in
+                        if entered { return false }
+                        entered = true
+                        return true
+                    }
+                    if shouldBlock {
+                        enteredFlowPrewarm.signal()
+                        _ = releaseFlowPrewarm.wait(timeout: .now() + 5.0)
+                    }
+                }
+            }
+
+            let monitor = MemoryPressureMonitor(
+                enableSystemSource: false,
+                availableMemoryOverride: { 1024 * 1024 * 1024 }
+            )
+            let memoryManager = MemoryBudgetManager<LoadInterceptBackend>(
+                policy: manifest.memoryPolicy,
+                monitor: monitor
+            )
+            let frontend = MockTextFrontend(phonesPerSegment: 10)
+            let pipeline = try VITSPipeline(
+                manifest: manifest,
+                bundleURL: bundleURL,
+                backend: backend,
+                frontend: frontend,
+                memoryManager: memoryManager
+            )
+            box.pipeline = pipeline
+            let voice = try pipeline.voiceStore.loadPrompt()
+            let segment = try XCTUnwrap(try frontend.process(text: "commit in acoustic").first)
+            var ctx = SynthesisContext<LoadInterceptBackend>(
+                utteranceID: UUID(),
+                sampleRate: 32_000,
+                scratchPool: ScratchBufferPool(),
+                cancellationToken: GSVCancellationToken(),
+                memoryManager: memoryManager,
+                rng: SplitMix64RNG(seed: 401),
+                noiseRNG: SplitMix64RNG(seed: 402)
+            )
+
+            try pipeline.synthesizeSegment(segment, voice: voice, context: &ctx) { _ in }
+            pipeline.drainBackgroundWork()
+
+            let flowLoads = inner.telemetrySnapshot().loadedFunctions.filter { $0 == "flow_96" }.count
+            XCTAssertEqual(flowLoads, 1, "In-flight flow_96 prewarm finishing during runAcousticStage must commit without reload")
+            XCTAssertTrue(memoryManager.isResident(stageID: "acoustic_flow", functionName: "flow_96"))
+            XCTAssertGreaterThanOrEqual(memoryManager.metricsSnapshot().hitCount, 2)
+        }
+
+        // Part B: A slow mispredicted prewarm finishing AFTER synthesizeSegment returns is discarded.
+        do {
+            let (bundleURL, _) = try MockBundleGenerator.createTemporaryVITSBundle(
+                maxResidentBuckets: 2,
+                prewarmEnabled: true,
+                prewarmMinAvailableMB: 1
+            )
+            tempDirs.append(bundleURL)
+            let manifestURL = bundleURL.appendingPathComponent("bundle_manifest.json")
+            var json = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any]
+            )
+            var pipelineJSON = try XCTUnwrap(json["pipeline"] as? [String: Any])
+            var semanticJSON = try XCTUnwrap(pipelineJSON["semantic"] as? [String: Any])
+            semanticJSON["max_new_tokens"] = 128
+            pipelineJSON["semantic"] = semanticJSON
+            json["pipeline"] = pipelineJSON
+            try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]).write(to: manifestURL)
+            let manifest = try VoiceBundleManifest.load(from: manifestURL)
+
+            let enteredPrior96 = DispatchSemaphore(value: 0)
+            let releasePrior96 = DispatchSemaphore(value: 0)
+
+            let inner = VITSMockBackend(
+                targetSemanticTokens: 100,
+                interChannels: 16,
+                onStepHook: { stepIdx in
+                    if stepIdx == 1 {
+                        _ = enteredPrior96.wait(timeout: .now() + 5.0)
+                    }
+                }
+            )
+            let backend = LoadInterceptBackend(inner: inner) { fnName in
+                if fnName == "prior_96" {
+                    enteredPrior96.signal()
+                    _ = releasePrior96.wait(timeout: .now() + 5.0)
+                }
+            }
+
+            let monitor = MemoryPressureMonitor(
+                enableSystemSource: false,
+                availableMemoryOverride: { 1024 * 1024 * 1024 }
+            )
+            let memoryManager = MemoryBudgetManager<LoadInterceptBackend>(
+                policy: manifest.memoryPolicy,
+                monitor: monitor
+            )
+            let frontend = MockTextFrontend(phonesPerSegment: 10)
+            let pipeline = try VITSPipeline(
+                manifest: manifest,
+                bundleURL: bundleURL,
+                backend: backend,
+                frontend: frontend,
+                memoryManager: memoryManager
+            )
+            let voice = try pipeline.voiceStore.loadPrompt()
+            let segment = try XCTUnwrap(try frontend.process(text: "discard after return").first)
+            var ctx = SynthesisContext<LoadInterceptBackend>(
+                utteranceID: UUID(),
+                sampleRate: 32_000,
+                scratchPool: ScratchBufferPool(),
+                cancellationToken: GSVCancellationToken(),
+                memoryManager: memoryManager,
+                rng: SplitMix64RNG(seed: 403),
+                noiseRNG: SplitMix64RNG(seed: 404)
+            )
+
+            // Actual generated tokens (100) use bucket 128; prior_96 prewarm finishes only after synthesizeSegment returns.
+            try pipeline.synthesizeSegment(segment, voice: voice, context: &ctx) { _ in }
+            releasePrior96.signal()
+            pipeline.drainBackgroundWork()
+
+            XCTAssertFalse(
+                memoryManager.isResident(stageID: "acoustic_prior", functionName: "prior_96"),
+                "Prewarm finishing after synthesizeSegment returns must be discarded"
+            )
+            XCTAssertFalse(memoryManager.isResident(stageID: "acoustic_flow", functionName: "flow_96"))
+            XCTAssertTrue(memoryManager.isResident(stageID: "acoustic_prior", functionName: "prior_128"))
+            XCTAssertTrue(memoryManager.isResident(stageID: "acoustic_flow", functionName: "flow_128"))
+        }
+    }
 }

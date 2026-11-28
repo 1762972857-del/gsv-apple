@@ -17,6 +17,14 @@ from unittest import mock
 import numpy as np
 
 from gsv_apple.cli.main import main as cli_main
+from gsv_apple.cli.pipeline_ops import (
+    DEFAULT_MAX_TOKENS_PER_PHONE,
+    MIN_SAFE_TARGET_PHONES,
+    WARN_SAFE_TARGET_PHONES,
+    VoicePromptTooLongError,
+    compute_safe_max_target_phones,
+    evaluate_voice_headroom,
+)
 from gsv_apple.core.contract import validate_manifest_file
 from gsv_apple.core.process_runner import SubprocessStageRunner
 from gsv_apple.plugins.frontend_ja_openjtalk import DICT_DIR_NAME, REQUIRED_DICT_SHA256
@@ -227,7 +235,7 @@ class CLIExportVerifyBundleTests(unittest.TestCase):
                 "--set",
                 "buckets.semantic_prefill=32,64",
                 "--set",
-                "buckets.acoustic=16,32",
+                "buckets.acoustic=16,40",
                 "--set",
                 "vocoder_window.core_frames=32",
                 "--set",
@@ -257,6 +265,11 @@ class CLIExportVerifyBundleTests(unittest.TestCase):
             self.assertTrue(exp_doc["ok"])
             self.assertEqual(exp_doc["quality_gate"]["numeric"]["status"], "pass")
             self.assertEqual(exp_doc["quality_gate"]["ear_review"], "pending")
+            self.assertEqual(err, "")
+            self.assertIn("voice_headroom", exp_doc)
+            self.assertGreaterEqual(exp_doc["voice_headroom"]["min_safe_target_phones"], MIN_SAFE_TARGET_PHONES)
+            self.assertEqual(sorted(exp_doc["voice_headroom"]["voices"].keys()), ["default", "soft"])
+            self.assertGreater(len(exp_doc["warnings"]), 0)
 
             # Verify bundle layout, manifest validity, zero host paths, run_report, and disjoint PIDs.
             manifest_path = bundle_dir / "bundle_manifest.json"
@@ -283,6 +296,8 @@ class CLIExportVerifyBundleTests(unittest.TestCase):
             self.assertEqual(run_report["ear_review"], "pending")
             self.assertEqual(run_report["numeric_status"], "pass")
             self.assertEqual(run_report["bundle_id"], "tiny-cli-v2pp")
+            self.assertEqual(run_report["voice_headroom"], exp_doc["voice_headroom"])
+            self.assertEqual(run_report["warnings"], exp_doc["warnings"])
             proc_iso = run_report["process_isolation"]
             self.assertTrue(proc_iso["disjoint"])
             self.assertIsNotNone(proc_iso["pytorch_pid"])
@@ -358,6 +373,9 @@ class CLIExportVerifyBundleTests(unittest.TestCase):
             self.assertTrue(rep_doc["ok"])
             self.assertEqual(rep_doc["ear_review"], "pending")
             self.assertEqual(sorted(rep_doc["voices"]), ["bright", "default", "soft"])
+            self.assertIn("voice_headroom", rep_doc)
+            self.assertEqual(sorted(rep_doc["voice_headroom"]["voices"].keys()), ["bright", "default", "soft"])
+            self.assertGreater(len(rep_doc["warnings"]), 0)
             self.assertEqual(rep_doc["memory_policy"]["max_resident_buckets"], 1)
             self.assertFalse(rep_doc["memory_policy"]["prewarm"]["enabled"])
             self.assertFalse(rep_doc["memory_policy"]["kv_state"]["retain_between_utterances"])
@@ -509,7 +527,7 @@ class CLIExportVerifyBundleTests(unittest.TestCase):
                     "--set",
                     "buckets.semantic_prefill=32,64",
                     "--set",
-                    "buckets.acoustic=16,32",
+                    "buckets.acoustic=16,40",
                     "--set",
                     "vocoder_window.core_frames=32",
                     "--set",
@@ -524,10 +542,11 @@ class CLIExportVerifyBundleTests(unittest.TestCase):
                     "--skip-verify",
                     "--out",
                     str(reexport_dir),
-                    "--json",
                 ]
             )
             self.assertEqual(rc_re, 0, f"re-export failed: {out_re}\n{err_re}")
+            self.assertIn("warning:", err_re)
+            self.assertIn("safe_max_target_phones=", err_re)
             self.assertFalse((reexport_dir / "frontend" / "stale.dict").exists())
             self.assertFalse((reexport_dir / "voices" / "stale.bin").exists())
             re_m = validate_manifest_file(reexport_dir / "bundle_manifest.json", verify_files=True)
@@ -553,6 +572,199 @@ class CLIExportVerifyBundleTests(unittest.TestCase):
             )
             self.assertEqual(rc_ns, 0, f"verify without artifact.state failed: {out_ns}\n{err_ns}")
             self.assertTrue(json.loads(out_ns)["ok"])
+
+            # 12) Safe target-phone gate: export aborts with VoicePromptTooLongError when P_safe < 16,
+            #     cleaning staging and preserving existing destination bundle untouched.
+            rc_short_aco, _, err_short_aco = _invoke_cli(
+                [
+                    "export",
+                    "--gpt",
+                    str(gpt_ckpt),
+                    "--sovits",
+                    str(sovits_ckpt),
+                    "--bundle-id",
+                    "too-tight-acoustic",
+                    "--policy",
+                    "balanced_dialogue",
+                    "--set",
+                    "buckets.semantic_prefill=32,64",
+                    "--set",
+                    "buckets.acoustic=16,32",
+                    "--set",
+                    "vocoder_window.core_frames=32",
+                    "--set",
+                    "vocoder_window.halo_frames=16",
+                    "--set",
+                    "vocoder_window.safety_margin_frames=4",
+                    "--ref-audio",
+                    str(ref_wav_1),
+                    "--ref-text",
+                    "おはよう。",
+                    "--no-dict",
+                    "--skip-verify",
+                    "--out",
+                    str(untouched_dst),
+                    "--json",
+                ]
+            )
+            self.assertNotEqual(rc_short_aco, 0)
+            err_doc = json.loads(err_short_aco)
+            self.assertEqual(err_doc["error_type"], "VoicePromptTooLongError")
+            self.assertIn("safe_max_target_phones=12", err_doc["error"])
+            self.assertIn("3-10s", err_doc["error"])
+            self.assertEqual(
+                (untouched_dst / "bundle_manifest.json").read_text(encoding="utf-8"),
+                sentinel_manifest,
+            )
+            self.assertEqual(list(tmp_dir.glob(f".{untouched_dst.name}.staging_*")), [])
+
+            # 13) Safe target-phone gate on bundle: adding an overlong reference prompt aborts with
+            #     VoicePromptTooLongError, cleans staging, and preserves existing destination bundle.
+            long_ref_wav = tmp_dir / "long_ref.wav"
+            _write_synthetic_wav(long_ref_wav, duration_s=1.8, freq=330.0)
+            rc_long_b, _, err_long_b = _invoke_cli(
+                [
+                    "bundle",
+                    str(repacked_dir),
+                    "--out",
+                    str(untouched_dst),
+                    "--gpt",
+                    str(gpt_ckpt),
+                    "--sovits",
+                    str(sovits_ckpt),
+                    "--voice",
+                    f"too_long={long_ref_wav}::今日は朝からよく晴れていて、午後も穏やかな風が続きます。::ja",
+                    "--json",
+                ]
+            )
+            self.assertNotEqual(rc_long_b, 0)
+            err_b_doc = json.loads(err_long_b)
+            self.assertEqual(err_b_doc["error_type"], "VoicePromptTooLongError")
+            self.assertIn("too_long", err_b_doc["error"])
+            self.assertEqual(
+                (untouched_dst / "bundle_manifest.json").read_text(encoding="utf-8"),
+                sentinel_manifest,
+            )
+            self.assertEqual(list(tmp_dir.glob(f".{untouched_dst.name}.staging_*")), [])
+
+            # Human-mode bundle with 16 <= P_safe < 48 succeeds and emits concise warning to stderr.
+            human_bundle_dir = tmp_dir / "human_warn_repacked.gsvbundle"
+            rc_hw, out_hw, err_hw = _invoke_cli(
+                [
+                    "bundle",
+                    str(repacked_dir),
+                    "--out",
+                    str(human_bundle_dir),
+                ]
+            )
+            self.assertEqual(rc_hw, 0, f"human bundle failed: {out_hw}\n{err_hw}")
+            self.assertIn("warning:", err_hw)
+            self.assertIn("safe_max_target_phones=", err_hw)
+            self.assertIn("bundle=", out_hw)
+
+    def test_safe_target_phone_four_wall_formula_and_headroom_gate(self) -> None:
+        self.assertEqual(DEFAULT_MAX_TOKENS_PER_PHONE, 2.5)
+        self.assertEqual(MIN_SAFE_TARGET_PHONES, 16)
+        self.assertEqual(WARN_SAFE_TARGET_PHONES, 48)
+
+        # Spec table concrete checks: prefill_max=640, kv_capacity=1024, acoustic_max=512, max_new=1000.
+        self.assertEqual(
+            compute_safe_max_target_phones(
+                prompt_phone_count=85,
+                prompt_code_count=190,
+                max_prefill=640,
+                kv_capacity=1024,
+                max_acoustic=512,
+                max_new_tokens=1000,
+            ),
+            204,
+        )
+        self.assertEqual(
+            compute_safe_max_target_phones(
+                prompt_phone_count=160,
+                prompt_code_count=290,
+                max_prefill=640,
+                kv_capacity=1024,
+                max_acoustic=512,
+                max_new_tokens=1000,
+            ),
+            164,
+        )
+        self.assertEqual(
+            compute_safe_max_target_phones(
+                prompt_phone_count=230,
+                prompt_code_count=400,
+                max_prefill=640,
+                kv_capacity=1024,
+                max_acoustic=512,
+                max_new_tokens=1000,
+            ),
+            10,
+        )
+        self.assertEqual(
+            compute_safe_max_target_phones(
+                prompt_phone_count=10,
+                prompt_code_count=10,
+                max_prefill=640,
+                kv_capacity=1024,
+                max_acoustic=512,
+                max_new_tokens=1000,
+                max_tokens_per_phone=0.0,
+            ),
+            0,
+        )
+
+        def _prompt(phones: int, codes: int) -> dict[str, Any]:
+            return {
+                "tensors": {
+                    "prompt_phone_ids": {"shape": [phones]},
+                    "prompt_codes": {"shape": [1, codes]},
+                }
+            }
+
+        # Healthy headroom (>= 48) -> zero warnings.
+        summary_ok, warnings_ok = evaluate_voice_headroom(
+            prompts={"normal": _prompt(85, 190), "long_ok": _prompt(160, 290)},
+            max_prefill=640,
+            kv_capacity=1024,
+            max_acoustic=512,
+            max_new_tokens=1000,
+        )
+        self.assertEqual(summary_ok["min_safe_target_phones"], 164)
+        self.assertEqual(summary_ok["voices"]["normal"]["ref_total"], 275)
+        self.assertEqual(summary_ok["voices"]["normal"]["safe_max_target_phones"], 204)
+        self.assertEqual(summary_ok["voices"]["long_ok"]["safe_max_target_phones"], 164)
+        self.assertEqual(warnings_ok, [])
+
+        # Low headroom (16 <= P_safe < 48) -> succeeds with structured warning.
+        summary_warn, warnings_low = evaluate_voice_headroom(
+            prompts={"tight": _prompt(200, 400)},  # R=600 -> wall_prefill=40
+            max_prefill=640,
+            kv_capacity=1024,
+            max_acoustic=512,
+            max_new_tokens=1000,
+        )
+        self.assertEqual(summary_warn["min_safe_target_phones"], 40)
+        self.assertEqual(len(warnings_low), 1)
+        self.assertEqual(warnings_low[0]["voice"], "tight")
+        self.assertEqual(warnings_low[0]["safe_max_target_phones"], 40)
+
+        # Illegal headroom (< 16) -> raises VoicePromptTooLongError.
+        with self.assertRaises(VoicePromptTooLongError) as ctx:
+            evaluate_voice_headroom(
+                prompts={"normal": _prompt(85, 190), "too_long": _prompt(230, 400)},
+                max_prefill=640,
+                kv_capacity=1024,
+                max_acoustic=512,
+                max_new_tokens=1000,
+            )
+        msg = str(ctx.exception)
+        self.assertIn("too_long", msg)
+        self.assertIn("R=630", msg)
+        self.assertIn("230 phones", msg)
+        self.assertIn("400 codes", msg)
+        self.assertIn("safe_max_target_phones=10", msg)
+        self.assertIn("3-10s", msg)
 
     def test_policy_six_dimensions_jsonl_from_corpus_and_voices_json(self) -> None:
         from gsv_apple.cli.pipeline_ops import parse_voice_specs

@@ -224,6 +224,12 @@ public protocol InferenceBackend: Sendable {
         frameCount: Int,
         into destination: inout Tensor
     ) throws
+
+    func purgeExpiredCaches()
+}
+
+public extension InferenceBackend {
+    func purgeExpiredCaches() {}
 }
 
 /// Validates that a concrete ``InferenceBackend`` satisfies a manifest's backend and capability requirements.

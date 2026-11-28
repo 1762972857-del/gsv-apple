@@ -135,6 +135,51 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
         self.latentChannelsLock = OSAllocatedUnfairLock(initialState: latentChannels)
     }
 
+    public static var defaultMaxTokensPerPhone: Double { 2.5 }
+    public static var minimumSafeTargetPhones: Int { 16 }
+
+    public static func safeMaxTargetPhones(
+        manifest: VoiceBundleManifest,
+        promptPhoneCount: Int,
+        promptCodeCount: Int,
+        maxTokensPerPhone: Double = defaultMaxTokensPerPhone
+    ) -> Int {
+        guard maxTokensPerPhone.isFinite, maxTokensPerPhone > 0 else { return 0 }
+        guard case .vits(let cfg) = manifest.pipeline else { return 0 }
+        let refTotal = max(0, promptPhoneCount) + max(0, promptCodeCount)
+        let maxPrefill = cfg.semantic.prefillBuckets.max() ?? 0
+        let maxAcoustic = cfg.acoustic.buckets.max() ?? cfg.semantic.maxNewTokens
+        let kvCap = manifest.artifacts[cfg.semantic.artifact]?.state?.kvCapacity ?? Self.defaultKVCapacity
+
+        let wallPrefill = maxPrefill - refTotal
+        let wallKV = clampedFloorInt(Double(kvCap - refTotal) / (1.0 + maxTokensPerPhone))
+        let wallAcoustic = clampedFloorInt(Double(maxAcoustic) / maxTokensPerPhone)
+        let wallMaxNew = clampedFloorInt(Double(cfg.semantic.maxNewTokens) / maxTokensPerPhone)
+        return max(0, min(wallPrefill, min(wallKV, min(wallAcoustic, wallMaxNew))))
+    }
+
+    public func safeMaxTargetPhones(
+        promptPhoneCount: Int,
+        promptCodeCount: Int,
+        maxTokensPerPhone: Double = defaultMaxTokensPerPhone
+    ) -> Int {
+        Self.safeMaxTargetPhones(
+            manifest: manifest,
+            promptPhoneCount: promptPhoneCount,
+            promptCodeCount: promptCodeCount,
+            maxTokensPerPhone: maxTokensPerPhone
+        )
+    }
+
+    private static func clampedFloorInt(_ value: Double) -> Int {
+        guard value.isFinite, value > 0 else { return 0 }
+        let floored = floor(value)
+        if floored >= Double(Int.max) {
+            return Int.max
+        }
+        return Int(floored)
+    }
+
     public static func maxTargetPhones(
         manifest: VoiceBundleManifest,
         promptPhoneCount: Int,
@@ -165,8 +210,12 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
         )
     }
 
-    internal func waitForPendingPrewarmForTesting() {
+    public func drainBackgroundWork() {
         prewarmQueue.sync {}
+    }
+
+    internal func waitForPendingPrewarmForTesting() {
+        drainBackgroundWork()
     }
 
     @inlinable
@@ -179,10 +228,14 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
         try context.checkSafePoint()
         guard !segment.phoneIDs.isEmpty else { return }
 
+        let segmentPrewarmToken = GSVCancellationToken()
+        defer { segmentPrewarmToken.cancel() }
+
         let (tokenHistory, promptCodeCount) = try runSemanticStage(
             segment: segment,
             voice: voice,
-            context: &context
+            context: &context,
+            segmentPrewarmToken: segmentPrewarmToken
         )
         let generatedCount = tokenHistory.count - promptCodeCount
         guard generatedCount > 0 else { return }
@@ -196,6 +249,7 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
             voice: voice,
             context: &context
         )
+        segmentPrewarmToken.cancel()
 
         try context.checkSafePoint()
         try runVocoderStage(
@@ -212,7 +266,8 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
     internal func runSemanticStage(
         segment: borrowing FrontendSegment,
         voice: borrowing VoicePrompt,
-        context: inout SynthesisContext<Backend>
+        context: inout SynthesisContext<Backend>,
+        segmentPrewarmToken: GSVCancellationToken
     ) throws -> (history: ContiguousArray<Int32>, promptCodeCount: Int) {
         let promptPhoneCount = try voice.withInt32Tensor(promptPhoneIDsKey) { buf, _ in buf.count }
         let promptCodeCount = try voice.withInt32Tensor(promptCodesKey) { buf, _ in buf.count }
@@ -321,76 +376,95 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
         scratch.ensureVocabCapacity(vocabSize, requiredTopK: samplerConfig.topK)
         scratch.withIOFloatBuffer(count: vocabSize) { _ in }
 
-        let stagePrewarmToken = GSVCancellationToken()
-        defer { stagePrewarmToken.cancel() }
+        let semanticStageToken = GSVCancellationToken()
+        defer { semanticStageToken.cancel() }
 
-        try memoryManager.withPinnedKVState(
+        var hitEOS = false
+
+        // Pin semantic/step before creating KV state so CoreMLBackend registers the loaded
+        // MLModel in its weak state-model cache and avoids a duplicate cold-start disk load.
+        try memoryManager.withPinnedBucket(
+            stageID: semanticStepStageID,
             artifact: semanticArtifact,
             bundleURL: bundleURL,
-            capacity: kvCapacity,
-            dtype: kvDType,
-            backend: backend
-        ) { kvState in
-            try memoryManager.withPinnedBucket(
-                stageID: semanticPrefillStageID,
+            functionName: stepFunctionName,
+            computeUnits: semanticArtifact.computeUnits,
+            backend: backend,
+            residency: .pinnedBase
+        ) { stepFn in
+            try memoryManager.withPinnedKVState(
                 artifact: semanticArtifact,
                 bundleURL: bundleURL,
-                functionName: prefillBucket.functionName,
-                computeUnits: semanticArtifact.computeUnits,
+                capacity: kvCapacity,
+                dtype: kvDType,
                 backend: backend
-            ) { prefillFn in
-                try MemoryBudgetManager<Backend>.withAutoreleasePool {
-                    try prefillFn.invoke(inputs: prefillInputs, state: kvState, outputs: &logitsOutputs)
+            ) { kvState in
+                try memoryManager.withPinnedBucket(
+                    stageID: semanticPrefillStageID,
+                    artifact: semanticArtifact,
+                    bundleURL: bundleURL,
+                    functionName: prefillBucket.functionName,
+                    computeUnits: semanticArtifact.computeUnits,
+                    backend: backend,
+                    residency: .bucketed
+                ) { prefillFn in
+                    try MemoryBudgetManager<Backend>.withAutoreleasePool {
+                        try prefillFn.invoke(inputs: prefillInputs, state: kvState, outputs: &logitsOutputs)
+                    }
                 }
-            }
 
-            if prewarmEnabled {
-                let estimatedLen = max(segment.phoneIDs.count * 2, segment.phoneIDs.count)
-                let predictedPrior = priorBuckets.predictBucket(forEstimatedLength: estimatedLen)
-                let predictedFlow = flowBuckets.predictBucket(forEstimatedLength: estimatedLen)
-                if predictedPrior != nil || predictedFlow != nil {
-                    let cancellationToken = context.cancellationToken
-                    prewarmQueue.async { [weak self] in
-                        guard let self, !cancellationToken.isCancelled, !stagePrewarmToken.isCancelled else { return }
-                        if let predictedPrior {
-                            _ = try? MemoryBudgetManager<Backend>.withAutoreleasePool {
-                                try self.memoryManager.prewarmBucketIfPermitted(
-                                    stageID: self.acousticPriorStageID,
-                                    artifact: self.acousticArtifact,
-                                    bundleURL: self.bundleURL,
-                                    functionName: predictedPrior.functionName,
-                                    computeUnits: self.acousticArtifact.computeUnits,
-                                    backend: self.backend,
-                                    estimatedBytes: self.acousticArtifact.bytes
-                                )
-                            }
+                if prewarmEnabled {
+                    let estimatedLen = max(segment.phoneIDs.count * 2, segment.phoneIDs.count)
+                    let predictedPrior = priorBuckets.predictBucket(forEstimatedLength: estimatedLen)
+                    let predictedFlow = flowBuckets.predictBucket(forEstimatedLength: estimatedLen)
+                    if predictedPrior != nil || predictedFlow != nil {
+                        let cancellationToken = context.cancellationToken
+                        let prewarmEpoch = memoryManager.currentEpoch
+                        // Scope commit abort to the segment's semantic+acoustic lifetime so an
+                        // already in-flight flow/prior load commits in time for runAcousticStage,
+                        // while semanticStageToken prevents starting new prewarms after decode exits.
+                        let shouldAbort: @Sendable () -> Bool = {
+                            cancellationToken.isCancelled || segmentPrewarmToken.isCancelled
                         }
-                        guard !cancellationToken.isCancelled, !stagePrewarmToken.isCancelled else { return }
-                        if let predictedFlow {
-                            _ = try? MemoryBudgetManager<Backend>.withAutoreleasePool {
-                                try self.memoryManager.prewarmBucketIfPermitted(
-                                    stageID: self.acousticFlowStageID,
-                                    artifact: self.acousticArtifact,
-                                    bundleURL: self.bundleURL,
-                                    functionName: predictedFlow.functionName,
-                                    computeUnits: self.acousticArtifact.computeUnits,
-                                    backend: self.backend,
-                                    estimatedBytes: self.acousticArtifact.bytes
-                                )
+                        prewarmQueue.async { [weak self] in
+                            guard let self, !shouldAbort(), !semanticStageToken.isCancelled else { return }
+                            if let predictedPrior {
+                                _ = try? MemoryBudgetManager<Backend>.withAutoreleasePool {
+                                    try self.memoryManager.prewarmBucketIfPermitted(
+                                        stageID: self.acousticPriorStageID,
+                                        artifact: self.acousticArtifact,
+                                        bundleURL: self.bundleURL,
+                                        functionName: predictedPrior.functionName,
+                                        computeUnits: self.acousticArtifact.computeUnits,
+                                        backend: self.backend,
+                                        estimatedBytes: self.acousticArtifact.bytes,
+                                        residency: .bucketed,
+                                        expectedEpoch: prewarmEpoch,
+                                        shouldAbort: shouldAbort
+                                    )
+                                }
+                            }
+                            guard !shouldAbort(), !semanticStageToken.isCancelled else { return }
+                            if let predictedFlow {
+                                _ = try? MemoryBudgetManager<Backend>.withAutoreleasePool {
+                                    try self.memoryManager.prewarmBucketIfPermitted(
+                                        stageID: self.acousticFlowStageID,
+                                        artifact: self.acousticArtifact,
+                                        bundleURL: self.bundleURL,
+                                        functionName: predictedFlow.functionName,
+                                        computeUnits: self.acousticArtifact.computeUnits,
+                                        backend: self.backend,
+                                        estimatedBytes: self.acousticArtifact.bytes,
+                                        residency: .bucketed,
+                                        expectedEpoch: prewarmEpoch,
+                                        shouldAbort: shouldAbort
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            try memoryManager.withPinnedBucket(
-                stageID: semanticStepStageID,
-                artifact: semanticArtifact,
-                bundleURL: bundleURL,
-                functionName: stepFunctionName,
-                computeUnits: semanticArtifact.computeUnits,
-                backend: backend
-            ) { stepFn in
                 var singleToken: Int32 = 0
                 var singleAudioPos: Int32 = 0
                 var singleCachePos: Int32 = 0
@@ -414,6 +488,7 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
                     }
 
                     if sampled.finished {
+                        hitEOS = true
                         break
                     }
                     tokenHistory.append(sampled.token)
@@ -437,6 +512,10 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
                     }
                 }
             }
+        }
+
+        if !hitEOS {
+            context.truncatedSegmentCount += 1
         }
 
         return (tokenHistory, promptCodeCount)
@@ -522,7 +601,8 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
             bundleURL: bundleURL,
             functionName: priorBucket.functionName,
             computeUnits: acousticArtifact.computeUnits,
-            backend: backend
+            backend: backend,
+            residency: .bucketed
         ) { priorFn in
             try MemoryBudgetManager<Backend>.withAutoreleasePool {
                 try priorFn.invoke(inputs: priorInputs, state: nil, outputs: &priorOutputs)
@@ -583,7 +663,8 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
             bundleURL: bundleURL,
             functionName: flowBucket.functionName,
             computeUnits: acousticArtifact.computeUnits,
-            backend: backend
+            backend: backend,
+            residency: .bucketed
         ) { flowFn in
             try MemoryBudgetManager<Backend>.withAutoreleasePool {
                 try flowFn.invoke(inputs: flowInputs, state: nil, outputs: &flowOutputs)
@@ -639,7 +720,8 @@ public final class VITSPipeline<Backend: InferenceBackend, Frontend: TextFronten
             bundleURL: bundleURL,
             functionName: vocoderFunctionName,
             computeUnits: vocoderArtifact.computeUnits,
-            backend: backend
+            backend: backend,
+            residency: .pinnedBase
         ) { vocoderFn in
             for winIdx in 0..<windowCount {
                 try context.checkSafePoint()

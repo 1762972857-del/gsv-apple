@@ -32,6 +32,10 @@ internal final class IndexedFeatureProvider: NSObject, MLFeatureProvider {
         }
     }
 
+    var nonNilSlotCount: Int {
+        slots.reduce(0) { $0 + ($1 != nil ? 1 : 0) }
+    }
+
     func featureValue(for featureName: String) -> MLFeatureValue? {
         guard let idx = nameToIndex[featureName] else { return nil }
         return slots[idx]
@@ -58,8 +62,18 @@ public final class CoreMLCompiledFunction: CompiledFunction, @unchecked Sendable
     private let executionLock = OSAllocatedUnfairLock()
     private let provider: IndexedFeatureProvider
     private let options: MLPredictionOptions
-    private var boundBackingIDs: [ObjectIdentifier] = []
-    private var hasBoundBackings: Bool = false
+
+    internal var retainedInputSlotCountForTesting: Int {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        return provider.nonNilSlotCount
+    }
+
+    internal var boundOutputBackingCountForTesting: Int {
+        executionLock.lock()
+        defer { executionLock.unlock() }
+        return options.outputBackings.count
+    }
 
     internal init(
         model: MLModel,
@@ -127,29 +141,19 @@ public final class CoreMLCompiledFunction: CompiledFunction, @unchecked Sendable
             provider.setFeatureValue(inputs[i].featureValue, at: i)
         }
 
-        if populateOutputs {
-            if hasBoundBackings {
+        try autoreleasepool {
+            defer {
+                // Clear slots and outputBackings inside the autoreleasepool before unlocking so
+                // caller-owned MLMultiArray buffers are never retained after invoke returns.
+                provider.clearSlots()
                 options.outputBackings = [:]
-                boundBackingIDs.removeAll(keepingCapacity: true)
-                hasBoundBackings = false
             }
-        } else {
-            var needsRebind = !hasBoundBackings || boundBackingIDs.count != outputs.count
-            if !needsRebind {
-                for i in 0..<outputs.count {
-                    if ObjectIdentifier(outputs[i].multiArray) != boundBackingIDs[i] {
-                        needsRebind = true
-                        break
-                    }
-                }
-            }
-            if needsRebind {
+
+            if !populateOutputs {
                 var backings: [String: Any] = [:]
                 backings.reserveCapacity(outputs.count)
-                boundBackingIDs.removeAll(keepingCapacity: true)
                 for i in 0..<outputs.count {
                     let array = outputs[i].multiArray
-                    boundBackingIDs.append(ObjectIdentifier(array))
                     let constraint = outputConstraints[i]
                     let dtypeMatches = constraint.dataType == nil || constraint.dataType == array.dataType
                     let shapeMatches = constraint.staticShape == nil || constraint.staticShape == outputs[i].shape
@@ -158,11 +162,8 @@ public final class CoreMLCompiledFunction: CompiledFunction, @unchecked Sendable
                     }
                 }
                 options.outputBackings = backings
-                hasBoundBackings = true
             }
-        }
 
-        try autoreleasepool {
             let result: any MLFeatureProvider
             do {
                 if let mlState {

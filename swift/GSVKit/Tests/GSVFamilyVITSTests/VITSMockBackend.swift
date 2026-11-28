@@ -126,6 +126,7 @@ struct VITSMockTelemetry: Sendable {
     let loadCount: Int
     let deallocatedCount: Int
     let loadedFunctions: [String]
+    let lifecycleEvents: [String]
     let invokedFunctions: [String]
     let prefillCalls: [CapturedPrefillInputs]
     let stepCalls: [CapturedStepCall]
@@ -270,6 +271,7 @@ final class VITSMockFunction: CompiledFunction, @unchecked Sendable {
             )
 
         case .prior(let bucket, let interChannels, let framesPerCode):
+            owner.firePriorInvokeHook()
             guard inputs.count == 5 else {
                 throw GSVError.invalidTensorShape("prior expects 5 inputs, got \(inputs.count)")
             }
@@ -469,6 +471,7 @@ final class VITSMockBackend: InferenceBackend, @unchecked Sendable {
         var loadCount = 0
         var deallocatedCount = 0
         var loadedFunctions: [String] = []
+        var lifecycleEvents: [String] = []
         var invokedFunctions: [String] = []
         var prefillCalls: [CapturedPrefillInputs] = []
         var stepCalls: [CapturedStepCall] = []
@@ -490,6 +493,7 @@ final class VITSMockBackend: InferenceBackend, @unchecked Sendable {
     private let injectNonFiniteVocoder: Bool
     private let recordHistory: Bool
     private let onStepHook: (@Sendable (Int) -> Void)?
+    private let onPriorInvokeHook: (@Sendable () -> Void)?
 
     init(
         vocabSize: Int = 1025,
@@ -501,7 +505,8 @@ final class VITSMockBackend: InferenceBackend, @unchecked Sendable {
         receptiveFieldFrames: Int = 11,
         injectNonFiniteVocoder: Bool = false,
         recordHistory: Bool = true,
-        onStepHook: (@Sendable (Int) -> Void)? = nil
+        onStepHook: (@Sendable (Int) -> Void)? = nil,
+        onPriorInvokeHook: (@Sendable () -> Void)? = nil
     ) {
         self.vocabSize = vocabSize
         self.eosToken = eosToken
@@ -513,6 +518,7 @@ final class VITSMockBackend: InferenceBackend, @unchecked Sendable {
         self.injectNonFiniteVocoder = injectNonFiniteVocoder
         self.recordHistory = recordHistory
         self.onStepHook = onStepHook
+        self.onPriorInvokeHook = onPriorInvokeHook
     }
 
     func telemetrySnapshot() -> VITSMockTelemetry {
@@ -521,6 +527,7 @@ final class VITSMockBackend: InferenceBackend, @unchecked Sendable {
                 loadCount: m.loadCount,
                 deallocatedCount: m.deallocatedCount,
                 loadedFunctions: m.loadedFunctions,
+                lifecycleEvents: m.lifecycleEvents,
                 invokedFunctions: m.invokedFunctions,
                 prefillCalls: m.prefillCalls,
                 stepCalls: m.stepCalls,
@@ -535,6 +542,10 @@ final class VITSMockBackend: InferenceBackend, @unchecked Sendable {
 
     func fireStepHook(_ stepIdx: Int) {
         onStepHook?(stepIdx)
+    }
+
+    func firePriorInvokeHook() {
+        onPriorInvokeHook?()
     }
 
     func recordInvoke(_ fn: String) {
@@ -569,6 +580,7 @@ final class VITSMockBackend: InferenceBackend, @unchecked Sendable {
             lock.withLock { m in
                 m.loadCount += 1
                 m.loadedFunctions.append(functionName)
+                m.lifecycleEvents.append("load:\(functionName)")
             }
         }
         return VITSMockFunction(
@@ -600,7 +612,10 @@ final class VITSMockBackend: InferenceBackend, @unchecked Sendable {
         _ = bundleURL
         _ = dtype
         if recordHistory {
-            lock.withLock { $0.stateCreationCount += 1 }
+            lock.withLock { m in
+                m.stateCreationCount += 1
+                m.lifecycleEvents.append("makeState")
+            }
         }
         return VITSMockKVState(
             capacity: capacity,

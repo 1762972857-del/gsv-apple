@@ -2,6 +2,7 @@
 import Foundation
 @testable import GSVBackendCoreML
 import GSVRuntime
+import os
 import XCTest
 
 final class GSVBackendCoreMLTests: XCTestCase {
@@ -705,6 +706,220 @@ final class GSVBackendCoreMLTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testCompiledFunctionDoesNotRetainInputOrOutputBuffersAfterInvoke() throws {
+        // 1. IndexedFeatureProvider.clearSlots() drops MLMultiArray references immediately.
+        let provider = IndexedFeatureProvider(orderedNames: ["a", "b"])
+        weak var weakSlotArray: MLMultiArray?
+        try autoreleasepool {
+            let tensor = try backend.makeTensor(shape: [1, 4], dtype: .float32)
+            weakSlotArray = tensor.multiArray
+            provider.setFeatureValue(tensor.featureValue, at: 0)
+            XCTAssertEqual(provider.nonNilSlotCount, 1)
+            provider.clearSlots()
+            XCTAssertEqual(provider.nonNilSlotCount, 0)
+        }
+        XCTAssertNil(weakSlotArray, "IndexedFeatureProvider.clearSlots() must drop MLMultiArray immediately")
+
+        // 2. Real CoreMLCompiledFunction clears provider slots & options.outputBackings in defer.
+        let dir = try makeTempDirectory()
+        let pkgURL = dir.appendingPathComponent("add_release.mlpackage", isDirectory: true)
+        try TinyCoreMLFixtureBuilder.writeSingleFunctionAddPackage(at: pkgURL)
+
+        let artifact = try makeArtifactSpec(path: "add_release.mlpackage", format: .mlpackage, computeUnits: .cpuOnly)
+        var fn: CoreMLCompiledFunction? = try backend.loadFunction(
+            artifact: artifact,
+            bundleURL: dir,
+            functionName: "main",
+            computeUnits: .cpuOnly
+        )
+
+        weak var weakLhsArray: MLMultiArray?
+        weak var weakRhsArray: MLMultiArray?
+        weak var weakOutArray: MLMultiArray?
+
+        // Preallocated outputBackings invoke.
+        try autoreleasepool {
+            var lhs = try backend.makeTensor(shape: [1, 4], dtype: .float32)
+            var rhs = try backend.makeTensor(shape: [1, 4], dtype: .float32)
+            let out = try backend.makeTensor(shape: [1, 4], dtype: .float32)
+            weakLhsArray = lhs.multiArray
+            weakRhsArray = rhs.multiArray
+            weakOutArray = out.multiArray
+
+            try [Float](arrayLiteral: 1, 2, 3, 4).withUnsafeBufferPointer { try backend.writeFloat32($0, into: &lhs) }
+            try [Float](arrayLiteral: 5, 6, 7, 8).withUnsafeBufferPointer { try backend.writeFloat32($0, into: &rhs) }
+
+            var outputs = [out]
+            try fn!.invoke(inputs: [lhs, rhs], state: nil, outputs: &outputs)
+
+            var readBuf = [Float](repeating: 0, count: 4)
+            _ = try readBuf.withUnsafeMutableBufferPointer { try backend.readFloat32(from: outputs[0], into: $0) }
+            XCTAssertEqual(readBuf, [6, 8, 10, 12])
+        }
+
+        XCTAssertEqual(fn!.retainedInputSlotCountForTesting, 0, "provider slots must be cleared after invoke")
+        XCTAssertEqual(fn!.boundOutputBackingCountForTesting, 0, "options.outputBackings must be cleared after invoke")
+
+        // Subsequent dynamic invoke replaces Core ML's internal E5RT last-bound buffers and confirms
+        // CoreMLCompiledFunction itself holds zero lingering references to the first call's I/O arrays.
+        weak var weakDynamicLhs: MLMultiArray?
+        weak var weakDynamicRhs: MLMultiArray?
+        try autoreleasepool {
+            var lhs = try backend.makeTensor(shape: [1, 4], dtype: .float32)
+            var rhs = try backend.makeTensor(shape: [1, 4], dtype: .float32)
+            weakDynamicLhs = lhs.multiArray
+            weakDynamicRhs = rhs.multiArray
+            try [Float](arrayLiteral: 2, 2, 2, 2).withUnsafeBufferPointer { try backend.writeFloat32($0, into: &lhs) }
+            try [Float](arrayLiteral: 3, 3, 3, 3).withUnsafeBufferPointer { try backend.writeFloat32($0, into: &rhs) }
+
+            var discovered: [CoreMLTensor] = []
+            try fn!.invoke(inputs: [lhs, rhs], state: nil, outputs: &discovered)
+            var readBuf = [Float](repeating: 0, count: 4)
+            _ = try readBuf.withUnsafeMutableBufferPointer { try backend.readFloat32(from: discovered[0], into: $0) }
+            XCTAssertEqual(readBuf, [5, 5, 5, 5])
+        }
+
+        XCTAssertEqual(fn!.retainedInputSlotCountForTesting, 0)
+        XCTAssertEqual(fn!.boundOutputBackingCountForTesting, 0)
+        XCTAssertNil(weakLhsArray, "First invoke input[0] MLMultiArray must not remain retained")
+        XCTAssertNil(weakRhsArray, "First invoke input[1] MLMultiArray must not remain retained")
+        XCTAssertNil(weakOutArray, "First invoke outputBacking MLMultiArray must not remain retained")
+
+        // Dropping the compiled function releases Core ML's internal E5RT buffer references too.
+        autoreleasepool {
+            fn = nil
+        }
+        XCTAssertNil(weakDynamicLhs)
+        XCTAssertNil(weakDynamicRhs)
+    }
+
+    func testMLPackageSingleFlightConcurrentCompilationAndRetryAfterFailure() throws {
+        let dir = try makeTempDirectory()
+        let pkgURL = dir.appendingPathComponent("singleflight.mlpackage", isDirectory: true)
+        try TinyCoreMLFixtureBuilder.writeSingleFunctionAddPackage(at: pkgURL)
+        let artifact = try makeArtifactSpec(path: "singleflight.mlpackage", format: .mlpackage, computeUnits: .cpuOnly)
+
+        // Part A: Deterministic Single-Flight with simulated failure -> in-flight cleanup -> retry succeeds once.
+        let enteredFirst = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let enteredSecond = DispatchSemaphore(value: 0)
+        let releaseSecond = DispatchSemaphore(value: 0)
+        let attemptLock = OSAllocatedUnfairLock(initialState: 0)
+
+        let hookedBackend = CoreMLBackend { packageURL in
+            let attempt = attemptLock.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if attempt == 1 {
+                enteredFirst.signal()
+                _ = releaseFirst.wait(timeout: .now() + 5.0)
+                throw GSVError.backendFailure("simulated transient compile failure")
+            }
+            enteredSecond.signal()
+            _ = releaseSecond.wait(timeout: .now() + 5.0)
+            let sem = DispatchSemaphore(value: 0)
+            let box = OSAllocatedUnfairLock<Result<URL, any Error>?>(initialState: nil)
+            MLModel.compileModel(at: packageURL) { res in
+                box.withLock { $0 = res }
+                sem.signal()
+            }
+            sem.wait()
+            return try box.withLock { $0 }!.get()
+        }
+
+        let utilityQueue = DispatchQueue(label: "com.gsvkit.test.sf.utility", qos: .utility)
+        let highQueue = DispatchQueue(label: "com.gsvkit.test.sf.high", qos: .userInitiated)
+
+        // Round 1: Two concurrent callers share the failing compilation and both observe the error.
+        let failGroup = DispatchGroup()
+        let failResults = OSAllocatedUnfairLock(initialState: [Bool]())
+        failGroup.enter()
+        utilityQueue.async {
+            do {
+                _ = try hookedBackend.loadFunction(artifact: artifact, bundleURL: dir, functionName: "main", computeUnits: .cpuOnly)
+                failResults.withLock { $0.append(true) }
+            } catch {
+                failResults.withLock { $0.append(false) }
+            }
+            failGroup.leave()
+        }
+        XCTAssertEqual(enteredFirst.wait(timeout: .now() + 5.0), .success)
+        failGroup.enter()
+        highQueue.async {
+            do {
+                _ = try hookedBackend.loadFunction(artifact: artifact, bundleURL: dir, functionName: "main", computeUnits: .cpuOnly)
+                failResults.withLock { $0.append(true) }
+            } catch {
+                failResults.withLock { $0.append(false) }
+            }
+            failGroup.leave()
+        }
+        // Let the second caller join the in-flight entry before releasing the failure.
+        Thread.sleep(forTimeInterval: 0.05)
+        releaseFirst.signal()
+        XCTAssertEqual(failGroup.wait(timeout: .now() + 10.0), .success)
+        XCTAssertEqual(failResults.withLock { $0 }, [false, false])
+        XCTAssertEqual(hookedBackend.packageCompilationCountForTesting, 1)
+        XCTAssertEqual(hookedBackend.inFlightCompilationCountForTesting, 0)
+
+        // Round 2: Retry after failure succeeds cleanly with Single-Flight coalescing both concurrent callers.
+        let retryGroup = DispatchGroup()
+        let retryResults = OSAllocatedUnfairLock(initialState: [Bool]())
+        retryGroup.enter()
+        utilityQueue.async {
+            do {
+                let fn = try hookedBackend.loadFunction(artifact: artifact, bundleURL: dir, functionName: "main", computeUnits: .cpuOnly)
+                retryResults.withLock { $0.append(fn.outputNames == ["sum_out"]) }
+            } catch {
+                retryResults.withLock { $0.append(false) }
+            }
+            retryGroup.leave()
+        }
+        XCTAssertEqual(enteredSecond.wait(timeout: .now() + 5.0), .success)
+        retryGroup.enter()
+        highQueue.async {
+            do {
+                let fn = try hookedBackend.loadFunction(artifact: artifact, bundleURL: dir, functionName: "main", computeUnits: .cpuOnly)
+                retryResults.withLock { $0.append(fn.outputNames == ["sum_out"]) }
+            } catch {
+                retryResults.withLock { $0.append(false) }
+            }
+            retryGroup.leave()
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+        releaseSecond.signal()
+        XCTAssertEqual(retryGroup.wait(timeout: .now() + 15.0), .success)
+        XCTAssertEqual(retryResults.withLock { $0 }, [true, true])
+        XCTAssertEqual(hookedBackend.packageCompilationCountForTesting, 2)
+        XCTAssertEqual(hookedBackend.inFlightCompilationCountForTesting, 0)
+
+        // Cached hit does not recompile.
+        _ = try hookedBackend.loadFunction(artifact: artifact, bundleURL: dir, functionName: "main", computeUnits: .cpuOnly)
+        XCTAssertEqual(hookedBackend.packageCompilationCountForTesting, 2)
+
+        // Part B: Real default CoreMLBackend under 4-way concurrent load compiles once.
+        let realBackend = CoreMLBackend()
+        let concurrentGroup = DispatchGroup()
+        let concurrentErrors = OSAllocatedUnfairLock(initialState: [String]())
+        let concurrentQueue = DispatchQueue(label: "com.gsvkit.test.sf.concurrent", attributes: .concurrent)
+        for _ in 0..<4 {
+            concurrentGroup.enter()
+            concurrentQueue.async {
+                do {
+                    _ = try realBackend.loadFunction(artifact: artifact, bundleURL: dir, functionName: "main", computeUnits: .cpuOnly)
+                } catch {
+                    concurrentErrors.withLock { $0.append(error.localizedDescription) }
+                }
+                concurrentGroup.leave()
+            }
+        }
+        XCTAssertEqual(concurrentGroup.wait(timeout: .now() + 15.0), .success)
+        XCTAssertTrue(concurrentErrors.withLock { $0.isEmpty })
+        XCTAssertEqual(realBackend.packageCompilationCountForTesting, 1)
+        XCTAssertEqual(realBackend.inFlightCompilationCountForTesting, 0)
     }
 
     func testOptionalRealBundleSmoke() throws {

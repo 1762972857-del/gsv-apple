@@ -1,23 +1,27 @@
+import Dispatch
 import Foundation
 import os
 
-/// Cache key identifying one compiled bucket function inside a specific pipeline stage.
 public struct BucketCacheKey: Hashable, Sendable {
     public let stageID: String
     public let functionName: String
 
-    /// Create a bucket cache key.
-    ///
-    /// - Parameters:
-    ///   - stageID: Logical pipeline stage identifier (e.g. `"semantic"`, `"acoustic"`, `"encoder"`).
-    ///   - functionName: Resolved physical function name inside the artifact (e.g. `"flow_256"`).
     public init(stageID: String, functionName: String) {
         self.stageID = stageID
         self.functionName = functionName
     }
 }
 
-/// Snapshot of ``MemoryBudgetManager`` residency, cache hits, evictions, and reclamation counters.
+public enum StageResidency: Sendable, Equatable {
+    case bucketed
+    case pinnedBase
+}
+
+public enum CacheEvictionLevel: Sendable, Equatable {
+    case softBuckets(releaseKVState: Bool = true)
+    case fullUnload
+}
+
 public struct MemoryBudgetMetrics: Sendable, Equatable {
     public let residentBucketCount: Int
     public let pinnedBucketCount: Int
@@ -29,19 +33,67 @@ public struct MemoryBudgetMetrics: Sendable, Equatable {
     public let hasResidentKVState: Bool
 }
 
-/// Coordinates per-stage LRU bucket residency, active-bucket pinning, `os_proc_available_memory()`
-/// prewarm gating, KV state lifecycle, and safe-point pressure reclamation.
 public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Sendable {
+    internal struct PressureDrainOutcome: Sendable {
+        let drained: Bool
+        let triggeredFullUnload: Bool
+        let shouldThrowUnloaded: Bool
+    }
+
+    // Per-key single-flight load using a transient serial queue so XNU Turnstile boosts a
+    // .utility prewarm thread to .userInitiated when an active utterance joins via `queue.sync {}`,
+    // while supporting any number of concurrent waiters safely (unlike single-waiter DispatchWorkItem.wait).
+    private final class InFlightLoad: @unchecked Sendable {
+        let queue: DispatchQueue
+        private let resultLock: OSAllocatedUnfairLock<Result<Backend.Function, Error>?>
+        // Accessed exclusively while holding MemoryBudgetManager.lock.
+        var wasInstalled: Bool = false
+
+        init(qos: DispatchQoS, load: @escaping @Sendable () -> Result<Backend.Function, Error>) {
+            let q = DispatchQueue(label: "com.gsvkit.memory.load", qos: qos)
+            let lock = OSAllocatedUnfairLock<Result<Backend.Function, Error>?>(initialState: nil)
+            self.queue = q
+            self.resultLock = lock
+            // Enqueue before publishing InFlightLoad so every subsequent `queue.sync {}` waiter
+            // is strictly ordered behind the load block.
+            q.async {
+                let outcome = load()
+                lock.withLock { $0 = outcome }
+            }
+        }
+
+        func waitForResult() -> Result<Backend.Function, Error>? {
+            queue.sync {}
+            return resultLock.withLock { $0 }
+        }
+    }
+
     private struct CacheEntry {
         let key: BucketCacheKey
         let function: Backend.Function
         var lastUsedTick: UInt64
         var pinCount: Int
+        var residency: StageResidency
+    }
+
+    private enum PrewarmPlan {
+        case alreadyResident
+        case aborted
+        case waitExisting(InFlightLoad)
+        case startNew(InFlightLoad)
+    }
+
+    private enum AcquirePlan {
+        case hit(Backend.Function)
+        case waitExisting(InFlightLoad)
+        case startNew(InFlightLoad)
     }
 
     private struct State {
         var entries: [BucketCacheKey: CacheEntry] = [:]
+        var inFlightLoads: [BucketCacheKey: InFlightLoad] = [:]
         var accessTick: UInt64 = 0
+        var epoch: UInt64 = 0
         var kvState: Backend.State?
         var kvPinCount: Int = 0
         var pendingKVRelease: Bool = false
@@ -60,11 +112,6 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
 
     private let lock: OSAllocatedUnfairLock<State>
 
-    /// Create a budget manager governed by the manifest's `memory_policy` and a ``MemoryPressureMonitor``.
-    ///
-    /// - Parameters:
-    ///   - policy: Decoded `MemoryPolicySpec` from `bundle_manifest.json`.
-    ///   - monitor: Atomic memory pressure & headroom monitor (creates a default one if omitted).
     public init(
         policy: VoiceBundleManifest.MemoryPolicySpec,
         monitor: MemoryPressureMonitor = MemoryPressureMonitor()
@@ -74,12 +121,10 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         self.lock = OSAllocatedUnfairLock(initialState: State())
     }
 
-    /// Execute `body` inside an Objective-C `autoreleasepool` so bridged backend temporaries
-    /// (such as `MLMultiArray` or `MLFeatureProvider` instances) are freed immediately per step.
-    ///
-    /// - Parameters:
-    ///   - body: Synchronous step or window closure.
-    /// - Returns: Value produced by `body`.
+    public var currentEpoch: UInt64 {
+        lock.withLock { $0.epoch }
+    }
+
     @inlinable
     public static func withAutoreleasePool<Result>(_ body: () throws -> Result) rethrows -> Result {
         try autoreleasepool {
@@ -87,15 +132,6 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         }
     }
 
-    /// Check whether sufficient memory headroom exists to prewarm the next predicted bucket.
-    ///
-    /// Evaluates `policy.prewarm.enabled`, checks for pending pressure flags, and compares
-    /// `monitor.availableMemoryBytes()` (backed by `os_proc_available_memory()` on iOS) against
-    /// `policy.prewarm.minAvailableMB` plus `requiredBytes`.
-    ///
-    /// - Parameters:
-    ///   - requiredBytes: Optional estimated size of the bucket function about to be loaded.
-    /// - Returns: `true` if prewarming is permitted, `false` otherwise.
     public func canPrewarmNextBucket(requiredBytes: Int = 0) -> Bool {
         guard policy.prewarm.enabled else {
             recordPrewarmSkipped()
@@ -120,42 +156,26 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         return true
     }
 
-    /// Forward an explicit UIKit/AppKit memory warning to the underlying monitor.
     public func handleMemoryWarning() {
         monitor.handleMemoryWarning()
     }
 
-    /// Forward a critical memory warning to the underlying monitor.
     public func handleCriticalMemoryWarning() {
         monitor.handleCriticalMemoryWarning()
     }
 
-    /// Forward an application background transition to the underlying monitor.
     public func handleDidEnterBackground() {
         monitor.handleDidEnterBackground()
     }
 
-    /// Reset transient `prewarmCancelled` / `pendingReleaseAll` flags when starting a new utterance.
     public func beginUtterance() {
         lock.withLock { state in
+            state.epoch &+= 1
             state.prewarmCancelled = false
             state.pendingReleaseAll = false
         }
     }
 
-    /// Pin and execute `body` with a cached or freshly loaded bucket function, enforcing
-    /// per-stage `max_resident_buckets` LRU eviction only across idle (`pinCount == 0`) entries.
-    ///
-    /// - Parameters:
-    ///   - stageID: Pipeline stage identifier owning this bucket table.
-    ///   - artifact: Artifact metadata from `bundle_manifest.json`.
-    ///   - bundleURL: Root directory of the `.gsvbundle`.
-    ///   - functionName: Resolved physical function name inside `artifact`.
-    ///   - computeUnits: Target compute unit preference.
-    ///   - backend: Concrete ``InferenceBackend`` instance.
-    ///   - body: Closure executed while the bucket function is pinned and protected from eviction.
-    /// - Returns: Value produced by `body`.
-    /// - Throws: Backend load errors or any error thrown by `body`.
     public func withPinnedBucket<Result>(
         stageID: String,
         artifact: VoiceBundleManifest.ArtifactSpec,
@@ -163,6 +183,7 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         functionName: String,
         computeUnits: ComputeUnitPreference,
         backend: Backend,
+        residency: StageResidency = .bucketed,
         _ body: (Backend.Function) throws -> Result
     ) throws -> Result {
         let key = BucketCacheKey(stageID: stageID, functionName: functionName)
@@ -171,6 +192,7 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
             artifact: artifact,
             bundleURL: bundleURL,
             computeUnits: computeUnits,
+            residency: residency,
             backend: backend
         )
         defer {
@@ -179,19 +201,6 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         return try body(function)
     }
 
-    /// Attempt to prewarm a bucket function into the LRU cache as an unpinned idle entry
-    /// if `canPrewarmNextBucket(requiredBytes:)` passes.
-    ///
-    /// - Parameters:
-    ///   - stageID: Pipeline stage identifier.
-    ///   - artifact: Artifact metadata.
-    ///   - bundleURL: Bundle root URL.
-    ///   - functionName: Resolved bucket function name.
-    ///   - computeUnits: Compute unit preference.
-    ///   - backend: Concrete backend used to load the function.
-    ///   - estimatedBytes: Optional byte estimate for the prewarm headroom gate.
-    /// - Returns: `true` if loaded or already resident, `false` if skipped by policy/headroom.
-    /// - Throws: Backend load errors if loading starts and fails.
     @discardableResult
     public func prewarmBucketIfPermitted(
         stageID: String,
@@ -200,54 +209,151 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         functionName: String,
         computeUnits: ComputeUnitPreference,
         backend: Backend,
-        estimatedBytes: Int = 0
+        estimatedBytes: Int = 0,
+        residency: StageResidency = .bucketed,
+        expectedEpoch: UInt64? = nil,
+        shouldAbort: (@Sendable () -> Bool)? = nil
     ) throws -> Bool {
+        let startEpoch = expectedEpoch ?? currentEpoch
+        if shouldAbort?() == true {
+            return false
+        }
+        if expectedEpoch != nil && currentEpoch != startEpoch {
+            return false
+        }
+
         let key = BucketCacheKey(stageID: stageID, functionName: functionName)
-        let alreadyResident = lock.withLock { $0.entries[key] != nil }
+        let alreadyResident: Bool = lock.withLock { state in
+            guard var existing = state.entries[key] else { return false }
+            if residency == .pinnedBase && existing.residency != .pinnedBase {
+                existing.residency = .pinnedBase
+                state.entries[key] = existing
+            }
+            return true
+        }
         if alreadyResident {
             return true
         }
         guard canPrewarmNextBucket(requiredBytes: estimatedBytes) else {
             return false
         }
-        let loaded = try backend.loadFunction(
-            artifact: artifact,
-            bundleURL: bundleURL,
-            functionName: functionName,
-            computeUnits: computeUnits
-        )
-        lock.withLock { state in
-            if state.prewarmCancelled || state.pendingReleaseAll {
-                return
-            }
-            if state.entries[key] == nil {
-                state.accessTick &+= 1
-                state.entries[key] = CacheEntry(
-                    key: key,
-                    function: loaded,
-                    lastUsedTick: state.accessTick,
-                    pinCount: 0
-                )
-                evictOverflowIdleBucketsLocked(stageID: stageID, state: &state)
-            }
+        if shouldAbort?() == true {
+            return false
         }
-        return true
+
+        let plan: PrewarmPlan = lock.withLock { state in
+            if state.epoch != startEpoch || state.prewarmCancelled || state.pendingReleaseAll {
+                return .aborted
+            }
+            if var existing = state.entries[key] {
+                if residency == .pinnedBase && existing.residency != .pinnedBase {
+                    existing.residency = .pinnedBase
+                    state.entries[key] = existing
+                }
+                return .alreadyResident
+            }
+            if let existingLoad = state.inFlightLoads[key] {
+                return .waitExisting(existingLoad)
+            }
+            let newLoad = InFlightLoad(qos: .utility) {
+                Result {
+                    try backend.loadFunction(
+                        artifact: artifact,
+                        bundleURL: bundleURL,
+                        functionName: functionName,
+                        computeUnits: computeUnits
+                    )
+                }
+            }
+            state.inFlightLoads[key] = newLoad
+            return .startNew(newLoad)
+        }
+
+        let inFlight: InFlightLoad
+        switch plan {
+        case .alreadyResident:
+            return true
+        case .aborted:
+            return false
+        case .startNew(let load), .waitExisting(let load):
+            inFlight = load
+        }
+
+        guard let loadResult = inFlight.waitForResult() else {
+            let removed: InFlightLoad? = lock.withLock { state in
+                if let current = state.inFlightLoads[key], current === inFlight {
+                    return state.inFlightLoads.removeValue(forKey: key)
+                }
+                return nil
+            }
+            _ = removed
+            throw GSVError.backendFailure("Prewarm load finished without result for \(stageID)/\(functionName)")
+        }
+
+        let loaded: Backend.Function
+        switch loadResult {
+        case .success(let fn):
+            loaded = fn
+        case .failure(let error):
+            let removed: InFlightLoad? = lock.withLock { state in
+                if let current = state.inFlightLoads[key], current === inFlight {
+                    return state.inFlightLoads.removeValue(forKey: key)
+                }
+                return nil
+            }
+            _ = removed
+            throw error
+        }
+
+        // Evaluate caller abort callback outside the lock to prevent lock-order inversions.
+        let abortedNow = shouldAbort?() ?? false
+        let commitOutcome: (resident: Bool, evicted: [Backend.Function], removedInFlight: InFlightLoad?) = lock.withLock { state in
+            let removedInFlight: InFlightLoad?
+            if let current = state.inFlightLoads[key], current === inFlight {
+                removedInFlight = state.inFlightLoads.removeValue(forKey: key)
+            } else {
+                removedInFlight = nil
+            }
+
+            if abortedNow || state.epoch != startEpoch || state.prewarmCancelled || state.pendingReleaseAll {
+                return (false, [], removedInFlight)
+            }
+
+            if var existing = state.entries[key] {
+                if residency == .pinnedBase && existing.residency != .pinnedBase {
+                    existing.residency = .pinnedBase
+                    state.entries[key] = existing
+                }
+                return (true, [], removedInFlight)
+            }
+
+            // If another waiter already installed this InFlightLoad and it was subsequently
+            // evicted within the same epoch, do not resurrect it or displace newer buckets.
+            if inFlight.wasInstalled {
+                return (false, [], removedInFlight)
+            }
+
+            var evicted: [Backend.Function] = []
+            state.accessTick &+= 1
+            state.entries[key] = CacheEntry(
+                key: key,
+                function: loaded,
+                lastUsedTick: state.accessTick,
+                pinCount: 0,
+                residency: residency
+            )
+            inFlight.wasInstalled = true
+            evictOverflowIdleBucketsLocked(stageID: stageID, state: &state, evicted: &evicted)
+            return (state.entries[key] != nil, evicted, removedInFlight)
+        }
+
+        // Destroy any evicted/discarded functions and completed InFlightLoad strictly outside lock.
+        _ = commitOutcome.evicted
+        _ = commitOutcome.removedInFlight
+        _ = loaded
+        return commitOutcome.resident
     }
 
-    /// Borrow and pin a stateful KV cache handle for the duration of `body`.
-    ///
-    /// Reuses the retained KV state across utterances when `policy.kvState.retainBetweenUtterances`
-    /// is `true`, resetting sequence position via `state.reset()`.
-    ///
-    /// - Parameters:
-    ///   - artifact: Semantic artifact metadata.
-    ///   - bundleURL: Bundle root URL.
-    ///   - capacity: KV sequence capacity.
-    ///   - dtype: KV state element precision.
-    ///   - backend: Concrete backend used to create fresh state handles.
-    ///   - body: Closure executed while KV state is pinned against pressure eviction.
-    /// - Returns: Value produced by `body`.
-    /// - Throws: Backend state creation/reset errors or errors thrown by `body`.
     public func withPinnedKVState<Result>(
         artifact: VoiceBundleManifest.ArtifactSpec,
         bundleURL: URL,
@@ -280,11 +386,14 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
                 capacity: capacity,
                 dtype: dtype
             )
-            lock.withLock { state in
+            let replaced: Backend.State? = lock.withLock { state in
+                let old = state.kvState
                 state.kvState = created
                 state.kvPinCount += 1
                 state.pendingKVRelease = false
+                return old
             }
+            _ = replaced
             kvState = created
         }
 
@@ -294,7 +403,6 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         return try body(kvState)
     }
 
-    /// Release cached KV state at the end of an utterance when `retain_between_utterances` is `false`.
     public func finishUtteranceKVLifecycle() {
         let toRelease: Backend.State? = lock.withLock { state in
             guard !policy.kvState.retainBetweenUtterances || state.pendingKVRelease else {
@@ -312,15 +420,53 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         try? toRelease?.release()
     }
 
-    /// Hot-path safe-point check combining atomic pressure observation and reclamation.
-    ///
-    /// When no pressure event is pending, this performs a single atomic load and returns immediately
-    /// without acquiring any lock.
-    ///
-    /// - Parameters:
-    ///   - scratchPool: Optional ``ScratchBufferPool`` eligible for `shrink_scratch`.
-    ///   - cancellationToken: Optional ``GSVCancellationToken`` cancelled on `release_all_models`.
-    /// - Throws: ``GSVError.modelUnloadedOnMemoryPressure`` if `release_all_models` fires.
+    public func evictIdleCaches(
+        level: CacheEvictionLevel,
+        scratchPool: ScratchBufferPool? = nil
+    ) {
+        let outcome: (evictedFunctions: [Backend.Function], kvToRelease: Backend.State?) = lock.withLock { state in
+            state.epoch &+= 1
+            state.prewarmCancelled = true
+
+            var evictedFunctions: [Backend.Function] = []
+            var kvToRelease: Backend.State?
+
+            switch level {
+            case .softBuckets(let releaseKVState):
+                evictAllIdleBucketsLocked(state: &state, includePinnedBase: false, evicted: &evictedFunctions)
+                if releaseKVState {
+                    if state.kvPinCount == 0 {
+                        if let existing = state.kvState {
+                            kvToRelease = existing
+                            state.kvState = nil
+                        }
+                        state.pendingKVRelease = false
+                    } else {
+                        state.pendingKVRelease = true
+                    }
+                }
+            case .fullUnload:
+                evictAllIdleBucketsLocked(state: &state, includePinnedBase: true, evicted: &evictedFunctions)
+                if state.kvPinCount == 0 {
+                    if let existing = state.kvState {
+                        kvToRelease = existing
+                        state.kvState = nil
+                    }
+                    state.pendingKVRelease = false
+                } else {
+                    state.pendingKVRelease = true
+                }
+            }
+
+            return (evictedFunctions, kvToRelease)
+        }
+
+        // Release backend functions and KV state strictly outside lock.
+        _ = outcome.evictedFunctions
+        scratchPool?.shrink()
+        try? outcome.kvToRelease?.release()
+    }
+
     @inlinable
     public func checkPressureAndDrainIfNeeded(
         scratchPool: ScratchBufferPool? = nil,
@@ -330,18 +476,26 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         try drainPendingPressure(scratchPool: scratchPool, cancellationToken: cancellationToken)
     }
 
-    /// Consume pending pressure events and execute the ordered actions declared in `policy.pressureResponse`.
-    ///
-    /// - Parameters:
-    ///   - scratchPool: Optional ``ScratchBufferPool`` to shrink when `shrink_scratch` is configured.
-    ///   - cancellationToken: Optional ``GSVCancellationToken`` cancelled if `release_all_models` triggers.
-    /// - Throws: ``GSVError.modelUnloadedOnMemoryPressure`` if `release_all_models` executes.
     public func drainPendingPressure(
         scratchPool: ScratchBufferPool? = nil,
         cancellationToken: GSVCancellationToken? = nil
     ) throws {
+        _ = try drainPendingPressureInternal(
+            scratchPool: scratchPool,
+            cancellationToken: cancellationToken,
+            throwOnReleaseAll: true
+        )
+    }
+
+    internal func drainPendingPressureInternal(
+        scratchPool: ScratchBufferPool? = nil,
+        cancellationToken: GSVCancellationToken? = nil,
+        throwOnReleaseAll: Bool
+    ) throws -> PressureDrainOutcome {
         let events = monitor.consumePendingEvents()
-        guard events.highestLevel != .none else { return }
+        guard events.highestLevel != .none else {
+            return PressureDrainOutcome(drained: false, triggeredFullUnload: false, shouldThrowUnloaded: false)
+        }
 
         var actions: [PressureAction] = []
         if events.hasWarning {
@@ -354,7 +508,6 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
             actions.append(contentsOf: policy.pressureResponse.critical)
         }
 
-        // Deduplicate while preserving the first-seen priority order outside the lock closure.
         var seenActions: Set<PressureAction> = []
         var uniqueActions: [PressureAction] = []
         uniqueActions.reserveCapacity(actions.count)
@@ -362,19 +515,33 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
             uniqueActions.append(action)
         }
         let orderedActions = uniqueActions
+        let includePinnedBase = events.hasCritical || events.hasBackground
 
-        let outcome = lock.withLock { (state: inout State) -> (shouldThrowUnloaded: Bool, kvToRelease: Backend.State?, shouldShrinkScratch: Bool) in
+        let outcome = lock.withLock { (state: inout State) -> (
+            shouldThrowUnloaded: Bool,
+            triggeredFullUnload: Bool,
+            kvToRelease: Backend.State?,
+            shouldShrinkScratch: Bool,
+            evictedFunctions: [Backend.Function]
+        ) in
             state.pressureDrainCount += 1
+            state.epoch &+= 1
             var shouldThrowUnloaded = false
+            var triggeredFullUnload = includePinnedBase
             var kvToRelease: Backend.State?
             var shouldShrinkScratch = false
+            var evictedFunctions: [Backend.Function] = []
 
             for action in orderedActions {
                 switch action {
                 case .cancelPrewarm:
                     state.prewarmCancelled = true
                 case .evictIdleBuckets:
-                    evictAllIdleBucketsLocked(state: &state)
+                    evictAllIdleBucketsLocked(
+                        state: &state,
+                        includePinnedBase: includePinnedBase,
+                        evicted: &evictedFunctions
+                    )
                 case .shrinkScratch:
                     shouldShrinkScratch = true
                 case .releaseKVState:
@@ -390,7 +557,12 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
                 case .releaseAllModels:
                     state.prewarmCancelled = true
                     state.pendingReleaseAll = true
-                    evictAllIdleBucketsLocked(state: &state)
+                    triggeredFullUnload = true
+                    evictAllIdleBucketsLocked(
+                        state: &state,
+                        includePinnedBase: true,
+                        evicted: &evictedFunctions
+                    )
                     if state.kvPinCount == 0 {
                         if let existing = state.kvState {
                             kvToRelease = existing
@@ -404,9 +576,11 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
                     shouldThrowUnloaded = true
                 }
             }
-            return (shouldThrowUnloaded, kvToRelease, shouldShrinkScratch)
+            return (shouldThrowUnloaded, triggeredFullUnload, kvToRelease, shouldShrinkScratch, evictedFunctions)
         }
 
+        // Destroy all evicted backend functions and release KV state strictly outside lock.
+        _ = outcome.evictedFunctions
         if outcome.shouldShrinkScratch {
             scratchPool?.shrink()
         }
@@ -414,24 +588,22 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
 
         if outcome.shouldThrowUnloaded {
             cancellationToken?.cancel()
-            throw GSVError.modelUnloadedOnMemoryPressure
+            if throwOnReleaseAll {
+                throw GSVError.modelUnloadedOnMemoryPressure
+            }
         }
+        return PressureDrainOutcome(
+            drained: true,
+            triggeredFullUnload: outcome.triggeredFullUnload,
+            shouldThrowUnloaded: outcome.shouldThrowUnloaded
+        )
     }
 
-    /// Check whether a specific bucket function is currently resident in the LRU cache.
-    ///
-    /// - Parameters:
-    ///   - stageID: Pipeline stage identifier.
-    ///   - functionName: Resolved physical function name.
-    /// - Returns: `true` if cached, `false` otherwise.
     public func isResident(stageID: String, functionName: String) -> Bool {
         let key = BucketCacheKey(stageID: stageID, functionName: functionName)
         return lock.withLock { $0.entries[key] != nil }
     }
 
-    /// Return current residency, hit/miss, eviction, and KV state telemetry counters.
-    ///
-    /// - Returns: Snapshot ``MemoryBudgetMetrics``.
     public func metricsSnapshot() -> MemoryBudgetMetrics {
         lock.withLock { state in
             let pinnedCount = state.entries.values.reduce(0) { $0 + ($1.pinCount > 0 ? 1 : 0) }
@@ -448,11 +620,6 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         }
     }
 
-    /// Return the number of currently resident bucket functions for a single stage or across all stages.
-    ///
-    /// - Parameters:
-    ///   - stageID: Optional stage filter; `nil` counts all stages.
-    /// - Returns: Number of resident cached functions.
     public func residentBucketCount(forStage stageID: String? = nil) -> Int {
         lock.withLock { state in
             guard let stageID else { return state.entries.count }
@@ -467,62 +634,130 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         artifact: VoiceBundleManifest.ArtifactSpec,
         bundleURL: URL,
         computeUnits: ComputeUnitPreference,
+        residency: StageResidency,
         backend: Backend
     ) throws -> Backend.Function {
-        if let cached = lock.withLock({ (state: inout State) -> Backend.Function? in
-            guard var entry = state.entries[key] else {
-                state.missCount += 1
-                return nil
+        let plan: AcquirePlan = lock.withLock { state in
+            if var entry = state.entries[key] {
+                state.hitCount += 1
+                state.accessTick &+= 1
+                entry.lastUsedTick = state.accessTick
+                entry.pinCount += 1
+                if residency == .pinnedBase {
+                    entry.residency = .pinnedBase
+                }
+                state.entries[key] = entry
+                return .hit(entry.function)
             }
-            state.hitCount += 1
-            state.accessTick &+= 1
-            entry.lastUsedTick = state.accessTick
-            entry.pinCount += 1
-            state.entries[key] = entry
-            return entry.function
-        }) {
-            return cached
+
+            state.missCount += 1
+            if let existingLoad = state.inFlightLoads[key] {
+                return .waitExisting(existingLoad)
+            }
+
+            let newLoad = InFlightLoad(qos: .userInitiated) {
+                Result {
+                    try backend.loadFunction(
+                        artifact: artifact,
+                        bundleURL: bundleURL,
+                        functionName: key.functionName,
+                        computeUnits: computeUnits
+                    )
+                }
+            }
+            state.inFlightLoads[key] = newLoad
+            return .startNew(newLoad)
         }
 
-        let loaded = try backend.loadFunction(
-            artifact: artifact,
-            bundleURL: bundleURL,
-            functionName: key.functionName,
-            computeUnits: computeUnits
-        )
+        let inFlight: InFlightLoad
+        switch plan {
+        case .hit(let cached):
+            return cached
+        case .startNew(let load), .waitExisting(let load):
+            inFlight = load
+        }
 
-        return lock.withLock { state in
+        guard let loadResult = inFlight.waitForResult() else {
+            let removed: InFlightLoad? = lock.withLock { state in
+                if let current = state.inFlightLoads[key], current === inFlight {
+                    return state.inFlightLoads.removeValue(forKey: key)
+                }
+                return nil
+            }
+            _ = removed
+            throw GSVError.backendFailure("In-flight load finished without result for \(key.stageID)/\(key.functionName)")
+        }
+
+        let loaded: Backend.Function
+        switch loadResult {
+        case .success(let fn):
+            loaded = fn
+        case .failure(let error):
+            let removed: InFlightLoad? = lock.withLock { state in
+                if let current = state.inFlightLoads[key], current === inFlight {
+                    return state.inFlightLoads.removeValue(forKey: key)
+                }
+                return nil
+            }
+            _ = removed
+            throw error
+        }
+
+        let installOutcome: (function: Backend.Function, evicted: [Backend.Function], removedInFlight: InFlightLoad?) = lock.withLock { state in
+            let removedInFlight: InFlightLoad?
+            if let current = state.inFlightLoads[key], current === inFlight {
+                removedInFlight = state.inFlightLoads.removeValue(forKey: key)
+            } else {
+                removedInFlight = nil
+            }
+
+            var evicted: [Backend.Function] = []
             if var existing = state.entries[key] {
                 state.accessTick &+= 1
                 existing.lastUsedTick = state.accessTick
                 existing.pinCount += 1
+                if residency == .pinnedBase {
+                    existing.residency = .pinnedBase
+                }
                 state.entries[key] = existing
-                return existing.function
+                return (existing.function, evicted, removedInFlight)
             }
+
             state.accessTick &+= 1
             state.entries[key] = CacheEntry(
                 key: key,
                 function: loaded,
                 lastUsedTick: state.accessTick,
-                pinCount: 1
+                pinCount: 1,
+                residency: residency
             )
-            evictOverflowIdleBucketsLocked(stageID: key.stageID, state: &state)
-            return loaded
+            inFlight.wasInstalled = true
+            evictOverflowIdleBucketsLocked(stageID: key.stageID, state: &state, evicted: &evicted)
+            return (loaded, evicted, removedInFlight)
         }
+
+        _ = installOutcome.evicted
+        _ = installOutcome.removedInFlight
+        return installOutcome.function
     }
 
     private func unpin(key: BucketCacheKey) {
-        lock.withLock { state in
-            guard var entry = state.entries[key] else { return }
+        let evicted: [Backend.Function] = lock.withLock { state in
+            guard var entry = state.entries[key] else { return [] }
             entry.pinCount = max(0, entry.pinCount - 1)
             state.entries[key] = entry
+            var removed: [Backend.Function] = []
             if entry.pinCount == 0 && state.pendingReleaseAll {
-                state.entries.removeValue(forKey: key)
-                state.evictionCount += 1
+                if let gone = state.entries.removeValue(forKey: key) {
+                    state.evictionCount += 1
+                    removed.append(gone.function)
+                }
             } else {
-                evictOverflowIdleBucketsLocked(stageID: key.stageID, state: &state)
+                evictOverflowIdleBucketsLocked(stageID: key.stageID, state: &state, evicted: &removed)
             }
+            return removed
         }
+        _ = evicted
     }
 
     private func unpinKVState() {
@@ -539,30 +774,49 @@ public final class MemoryBudgetManager<Backend: InferenceBackend>: @unchecked Se
         try? toRelease?.release()
     }
 
-    private func evictOverflowIdleBucketsLocked(stageID: String, state: inout State) {
+    private func evictOverflowIdleBucketsLocked(
+        stageID: String,
+        state: inout State,
+        evicted: inout [Backend.Function]
+    ) {
         let limit = max(1, policy.maxResidentBuckets)
-        let stageEntries = state.entries.values.filter { $0.key.stageID == stageID }
-        guard stageEntries.count > limit else { return }
+        var bucketedCount = 0
+        var idleCandidates: [(key: BucketCacheKey, lastUsedTick: UInt64)] = []
+        for entry in state.entries.values where entry.key.stageID == stageID && entry.residency == .bucketed {
+            bucketedCount += 1
+            if entry.pinCount == 0 {
+                idleCandidates.append((entry.key, entry.lastUsedTick))
+            }
+        }
+        guard bucketedCount > limit, !idleCandidates.isEmpty else { return }
 
-        // Sort idle entries by oldest `lastUsedTick` first; never evict pinned entries (`pinCount > 0`).
-        let idleSorted = stageEntries
-            .filter { $0.pinCount == 0 }
-            .sorted { $0.lastUsedTick < $1.lastUsedTick }
-
-        var currentCount = stageEntries.count
-        for candidate in idleSorted {
-            if currentCount <= limit { break }
-            if state.entries.removeValue(forKey: candidate.key) != nil {
+        // Evict oldest idle bucketed entries first; never evict pinned or pinnedBase entries.
+        idleCandidates.sort { $0.lastUsedTick < $1.lastUsedTick }
+        for candidate in idleCandidates {
+            if bucketedCount <= limit { break }
+            if let removed = state.entries.removeValue(forKey: candidate.key) {
+                evicted.append(removed.function)
                 state.evictionCount += 1
-                currentCount -= 1
+                bucketedCount -= 1
             }
         }
     }
 
-    private func evictAllIdleBucketsLocked(state: inout State) {
-        let idleKeys = state.entries.values.compactMap { $0.pinCount == 0 ? $0.key : nil }
+    private func evictAllIdleBucketsLocked(
+        state: inout State,
+        includePinnedBase: Bool,
+        evicted: inout [Backend.Function]
+    ) {
+        let idleKeys = state.entries.values.compactMap { entry -> BucketCacheKey? in
+            guard entry.pinCount == 0 else { return nil }
+            if !includePinnedBase && entry.residency == .pinnedBase {
+                return nil
+            }
+            return entry.key
+        }
         for key in idleKeys {
-            if state.entries.removeValue(forKey: key) != nil {
+            if let removed = state.entries.removeValue(forKey: key) {
+                evicted.append(removed.function)
                 state.evictionCount += 1
             }
         }

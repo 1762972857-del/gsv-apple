@@ -51,6 +51,159 @@ _IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}\Z")
 _LANG_RE = re.compile(r"^[a-z]{2,3}\Z")
 _VERSION_VAL_RE = re.compile(r"^[A-Za-z0-9_.+-]+\Z")
 
+DEFAULT_MAX_TOKENS_PER_PHONE: float = 2.5
+MIN_SAFE_TARGET_PHONES: int = 16
+WARN_SAFE_TARGET_PHONES: int = 48
+
+
+class VoicePromptTooLongError(ValueError):
+    def __init__(
+        self,
+        *,
+        voice_name: str,
+        prompt_phones: int,
+        prompt_codes: int,
+        safe_max_target_phones: int,
+        min_safe_target_phones: int = MIN_SAFE_TARGET_PHONES,
+    ) -> None:
+        ref_total = max(0, int(prompt_phones)) + max(0, int(prompt_codes))
+        self.voice_name = voice_name
+        self.prompt_phones = int(prompt_phones)
+        self.prompt_codes = int(prompt_codes)
+        self.ref_total = ref_total
+        self.safe_max_target_phones = int(safe_max_target_phones)
+        self.min_safe_target_phones = int(min_safe_target_phones)
+        super().__init__(
+            f"Voice {voice_name!r} reference prompt exceeds safe bucket headroom: "
+            f"R={ref_total} ({self.prompt_phones} phones + {self.prompt_codes} codes) yields "
+            f"safe_max_target_phones={self.safe_max_target_phones} < {self.min_safe_target_phones}. "
+            "Trim the reference audio to 3-10s or increase prefill/acoustic bucket limits."
+        )
+
+
+def compute_safe_max_target_phones(
+    *,
+    prompt_phone_count: int,
+    prompt_code_count: int,
+    max_prefill: int,
+    kv_capacity: int,
+    max_acoustic: int,
+    max_new_tokens: int,
+    max_tokens_per_phone: float = DEFAULT_MAX_TOKENS_PER_PHONE,
+) -> int:
+    if max_tokens_per_phone <= 0.0:
+        return 0
+    ref_total = max(0, int(prompt_phone_count)) + max(0, int(prompt_code_count))
+    wall_prefill = int(max_prefill) - ref_total
+    wall_kv = math.floor((int(kv_capacity) - ref_total) / (1.0 + max_tokens_per_phone))
+    wall_acoustic = math.floor(int(max_acoustic) / max_tokens_per_phone)
+    wall_max_new = math.floor(int(max_new_tokens) / max_tokens_per_phone)
+    return max(0, min(wall_prefill, wall_kv, wall_acoustic, wall_max_new))
+
+
+def _prompt_token_counts(prompt_desc: Mapping[str, Any]) -> tuple[int, int]:
+    tensors = prompt_desc["tensors"]
+    prompt_phones = int(math.prod(int(d) for d in tensors["prompt_phone_ids"]["shape"]))
+    prompt_codes = int(math.prod(int(d) for d in tensors["prompt_codes"]["shape"]))
+    return prompt_phones, prompt_codes
+
+
+def evaluate_voice_headroom(
+    *,
+    prompts: Mapping[str, Mapping[str, Any]],
+    max_prefill: int,
+    kv_capacity: int,
+    max_acoustic: int,
+    max_new_tokens: int,
+    max_tokens_per_phone: float = DEFAULT_MAX_TOKENS_PER_PHONE,
+    min_safe_target_phones: int = MIN_SAFE_TARGET_PHONES,
+    warn_safe_target_phones: int = WARN_SAFE_TARGET_PHONES,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    per_voice: dict[str, dict[str, int]] = {}
+    warnings: list[dict[str, Any]] = []
+    min_safe: int | None = None
+
+    for v_name in sorted(prompts.keys()):
+        prompt_phones, prompt_codes = _prompt_token_counts(prompts[v_name])
+        ref_total = max(0, prompt_phones) + max(0, prompt_codes)
+        safe_phones = compute_safe_max_target_phones(
+            prompt_phone_count=prompt_phones,
+            prompt_code_count=prompt_codes,
+            max_prefill=max_prefill,
+            kv_capacity=kv_capacity,
+            max_acoustic=max_acoustic,
+            max_new_tokens=max_new_tokens,
+            max_tokens_per_phone=max_tokens_per_phone,
+        )
+        if safe_phones < min_safe_target_phones:
+            raise VoicePromptTooLongError(
+                voice_name=v_name,
+                prompt_phones=prompt_phones,
+                prompt_codes=prompt_codes,
+                safe_max_target_phones=safe_phones,
+                min_safe_target_phones=min_safe_target_phones,
+            )
+        if safe_phones < warn_safe_target_phones:
+            warnings.append(
+                {
+                    "code": "voice_prompt_low_headroom",
+                    "voice": v_name,
+                    "ref_total": ref_total,
+                    "prompt_phones": prompt_phones,
+                    "prompt_codes": prompt_codes,
+                    "safe_max_target_phones": safe_phones,
+                    "recommended_min_target_phones": warn_safe_target_phones,
+                    "message": (
+                        f"Voice {v_name!r} has low target-phone headroom: "
+                        f"safe_max_target_phones={safe_phones} (< {warn_safe_target_phones}, "
+                        f"R={ref_total} = {prompt_phones} phones + {prompt_codes} codes). "
+                        "Consider trimming the reference audio to 3-10s."
+                    ),
+                }
+            )
+        per_voice[v_name] = {
+            "ref_total": ref_total,
+            "prompt_phones": prompt_phones,
+            "prompt_codes": prompt_codes,
+            "safe_max_target_phones": safe_phones,
+        }
+        min_safe = safe_phones if min_safe is None else min(min_safe, safe_phones)
+
+    summary: dict[str, Any] = {
+        "min_safe_target_phones": min_safe if min_safe is not None else 0,
+        "voices": per_voice,
+    }
+    return summary, warnings
+
+
+def evaluate_manifest_voice_headroom(
+    manifest: Mapping[str, Any],
+    *,
+    max_tokens_per_phone: float = DEFAULT_MAX_TOKENS_PER_PHONE,
+    min_safe_target_phones: int = MIN_SAFE_TARGET_PHONES,
+    warn_safe_target_phones: int = WARN_SAFE_TARGET_PHONES,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    pipeline = manifest["pipeline"]
+    sem_cfg = pipeline["semantic"]
+    sem_art = manifest["artifacts"][sem_cfg["artifact"]]
+    max_prefill = max(int(b) for b in sem_cfg["prefill_buckets"])
+    kv_capacity = int(sem_art.get("state", {}).get("kv_capacity", max(1024, max_prefill)))
+    max_new_tokens = int(sem_cfg["max_new_tokens"])
+    if "acoustic" in pipeline:
+        max_acoustic = max(int(b) for b in pipeline["acoustic"]["buckets"])
+    else:
+        max_acoustic = max_new_tokens
+    return evaluate_voice_headroom(
+        prompts=manifest["voices"]["prompts"],
+        max_prefill=max_prefill,
+        kv_capacity=kv_capacity,
+        max_acoustic=max_acoustic,
+        max_new_tokens=max_new_tokens,
+        max_tokens_per_phone=max_tokens_per_phone,
+        min_safe_target_phones=min_safe_target_phones,
+        warn_safe_target_phones=warn_safe_target_phones,
+    )
+
 
 def default_output_root() -> Path:
     raw = os.environ.get("GSV_OUTPUT_ROOT") or os.environ.get("GSV_CACHE_DIR")
@@ -1606,6 +1759,24 @@ def run_export(
             cfg = insp["model_config"]
             gpt_cfg = cfg["gpt"]
             synthetic = bool(cfg.get("synthetic", False))
+            max_new_tokens = 64 if synthetic else 1000
+
+            # Enforce four-wall safe target-phone headroom before expensive Core ML compilation.
+            sem_spec = next(s for s in pt_payload["stage_specs"] if s["stage_name"] == "semantic")
+            prefill_buckets = [int(b) for b in effective_policy["buckets"]["semantic_prefill"]]
+            acoustic_buckets = [int(b) for b in effective_policy["buckets"]["acoustic"]]
+            max_prefill = max(prefill_buckets)
+            max_acoustic = max(acoustic_buckets) if acoustic_buckets else max_new_tokens
+            kv_capacity = int(
+                sem_spec["metadata"].get("state", {}).get("kv_capacity", max(1024, max_prefill))
+            )
+            voice_headroom, warnings = evaluate_voice_headroom(
+                prompts=pt_payload["voice_prompts"],
+                max_prefill=max_prefill,
+                kv_capacity=kv_capacity,
+                max_acoustic=max_acoustic,
+                max_new_tokens=max_new_tokens,
+            )
 
             # Stage 2: Core ML conversion & compilation inside isolated apple_runtime orchestrator
             # so the main CLI process never imports coremltools or torch.
@@ -1658,7 +1829,6 @@ def run_export(
             if converter_versions:
                 provenance_block["converter_versions"] = converter_versions
 
-            max_new_tokens = 64 if synthetic else 1000
             manifest: dict[str, Any] = {
                 "schema": "gsv-voicebundle/1.0",
                 "requires_runtime": "0.1",
@@ -1790,6 +1960,8 @@ def run_export(
                 "bundle_bytes": bundle_bytes,
                 "artifact_bytes": {k: int(v["bytes"]) for k, v in compiled_artifacts.items()},
                 "voices": sorted(manifest["voices"]["prompts"].keys()),
+                "voice_headroom": voice_headroom,
+                "warnings": warnings,
                 "frontend_assets_count": len(frontend_assets),
                 "numeric_status": manifest["quality_gate"]["numeric"]["status"],
                 "numeric_summary": manifest["quality_gate"]["numeric"].get("summary"),
@@ -1825,6 +1997,8 @@ def run_export(
                 "bundle_dir": str(bundle_dir),
                 "manifest_path": str(manifest_path),
                 "report_path": str(verified_report_out),
+                "voice_headroom": voice_headroom,
+                "warnings": warnings,
                 "quality_gate": manifest["quality_gate"],
                 "run_report": run_report,
             }
@@ -2275,6 +2449,7 @@ def run_bundle(
             )
         manifest["voices"]["default_voice"] = final_default_voice
         manifest["voices"]["prompts"] = prompts_out
+        voice_headroom, warnings = evaluate_manifest_voice_headroom(manifest)
 
         # 3) Copy or update frontend assets (dictionary / user.dict).
         src_frontend_dir = src / "frontend"
@@ -2349,6 +2524,8 @@ def run_bundle(
         "manifest_path": str(manifest_path),
         "voices": sorted(prompts_out.keys()),
         "default_voice": final_default_voice,
+        "voice_headroom": voice_headroom,
+        "warnings": warnings,
         "frontend_assets_count": len(frontend_assets),
         "memory_policy": manifest["memory_policy"],
         "ear_review": manifest["quality_gate"]["ear_review"],

@@ -17,6 +17,10 @@ import uuid
 import numpy as np
 
 from gsv_apple import __version__
+from gsv_apple.cli.pipeline_ops import (
+    DEFAULT_MAX_TOKENS_PER_PHONE,
+    compute_safe_max_target_phones,
+)
 from gsv_apple.core.contract import (
     ensure_output_outside_git_worktree,
     validate_manifest_file,
@@ -402,35 +406,41 @@ def _compute_max_target_phones(
     manifest: Mapping[str, Any],
     voice_name: str,
     *,
-    min_generation_steps: int = 16,
+    max_tokens_per_phone: float = DEFAULT_MAX_TOKENS_PER_PHONE,
 ) -> int:
     pipeline = manifest["pipeline"]
     sem_cfg = pipeline["semantic"]
     artifacts = manifest["artifacts"]
     sem_art = artifacts[sem_cfg["artifact"]]
-    kv_capacity = int(sem_art.get("state", {}).get("kv_capacity", 1024))
     max_prefill = max(int(b) for b in sem_cfg["prefill_buckets"])
+    kv_capacity = int(sem_art.get("state", {}).get("kv_capacity", max(1024, max_prefill)))
+    max_new_tokens = int(sem_cfg["max_new_tokens"])
     if "acoustic" in pipeline:
         max_acoustic = max(int(b) for b in pipeline["acoustic"]["buckets"])
     else:
-        max_acoustic = int(sem_cfg["max_new_tokens"])
+        max_acoustic = max_new_tokens
 
     prompt_tensors = manifest["voices"]["prompts"][voice_name]["tensors"]
     prompt_phone_count = int(math.prod(int(d) for d in prompt_tensors["prompt_phone_ids"]["shape"]))
     prompt_code_count = int(math.prod(int(d) for d in prompt_tensors["prompt_codes"]["shape"]))
     ref_total = max(0, prompt_phone_count) + max(0, prompt_code_count)
-    min_steps = max(0, int(min_generation_steps))
 
-    budget = min(
-        max_acoustic,
-        max_prefill - ref_total,
-        kv_capacity - ref_total - min_steps,
+    budget = compute_safe_max_target_phones(
+        prompt_phone_count=prompt_phone_count,
+        prompt_code_count=prompt_code_count,
+        max_prefill=max_prefill,
+        kv_capacity=kv_capacity,
+        max_acoustic=max_acoustic,
+        max_new_tokens=max_new_tokens,
+        max_tokens_per_phone=max_tokens_per_phone,
     )
     if budget <= 0:
         raise ValueError(
             f"Bundle {manifest['bundle_id']!r} voice {voice_name!r} has non-positive "
-            f"max_target_phones={budget} (max_acoustic={max_acoustic}, max_prefill={max_prefill}, "
-            f"kv_capacity={kv_capacity}, ref_total={ref_total}, min_generation_steps={min_steps})"
+            f"safe_max_target_phones={budget} (max_acoustic={max_acoustic}, "
+            f"max_prefill={max_prefill}, kv_capacity={kv_capacity}, "
+            f"max_new_tokens={max_new_tokens}, ref_total={ref_total}, "
+            f"max_tokens_per_phone={max_tokens_per_phone})"
         )
     return int(budget)
 

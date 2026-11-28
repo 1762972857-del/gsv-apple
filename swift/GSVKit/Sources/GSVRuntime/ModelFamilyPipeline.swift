@@ -211,6 +211,7 @@ public struct SynthesisContext<Backend: InferenceBackend> {
     public var noiseRNG: SplitMix64RNG
     public var chunkIndexCounter: Int
     public var emittedSampleOffset: Int64
+    public var truncatedSegmentCount: Int
 
     /// Create a synthesis execution context for one utterance.
     ///
@@ -240,6 +241,7 @@ public struct SynthesisContext<Backend: InferenceBackend> {
         self.noiseRNG = noiseRNG
         self.chunkIndexCounter = 0
         self.emittedSampleOffset = 0
+        self.truncatedSegmentCount = 0
     }
 
     /// Unified safe checkpoint invoked at every GPT step, ODE step, vocoder window, and stage boundary.
@@ -266,6 +268,11 @@ public struct SynthesisResult: Sendable, Equatable {
     public let totalChunks: Int
     public let segmentCount: Int
     public let elapsedSeconds: Double
+    public let truncatedSegmentCount: Int
+
+    public var hitMaxStepsWithoutEOS: Bool {
+        truncatedSegmentCount > 0
+    }
 
     /// Audio duration in seconds (`totalSamples / sampleRate`).
     public var audioDurationSeconds: Double {
@@ -286,7 +293,8 @@ public struct SynthesisResult: Sendable, Equatable {
         totalSamples: Int64,
         totalChunks: Int,
         segmentCount: Int,
-        elapsedSeconds: Double
+        elapsedSeconds: Double,
+        truncatedSegmentCount: Int = 0
     ) {
         self.utteranceID = utteranceID
         self.sampleRate = sampleRate
@@ -294,6 +302,7 @@ public struct SynthesisResult: Sendable, Equatable {
         self.totalChunks = totalChunks
         self.segmentCount = segmentCount
         self.elapsedSeconds = elapsedSeconds
+        self.truncatedSegmentCount = truncatedSegmentCount
     }
 }
 
@@ -335,4 +344,10 @@ public protocol ModelFamilyPipeline: Sendable {
         context: inout SynthesisContext<Backend>,
         emit: (borrowing AudioChunk) throws -> Void
     ) throws
+
+    func drainBackgroundWork()
+}
+
+public extension ModelFamilyPipeline {
+    func drainBackgroundWork() {}
 }

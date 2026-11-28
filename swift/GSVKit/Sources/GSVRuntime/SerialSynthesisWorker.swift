@@ -1,29 +1,16 @@
 import Dispatch
 import Foundation
+import os
 
-/// Dedicated non-`MainActor` serial inference worker owning one statically specialized ``ModelFamilyPipeline``.
-///
-/// Architectural guarantees:
-/// - Executes voice loading, text frontend tokenization, model bucket loading, and synthesis strictly
-///   on `DispatchQueue(label: "com.gsvkit.inference.serial", qos: .userInitiated)`.
-/// - Enforces `dispatchPrecondition(condition: .notOnQueue(.main))` at entry points so SwiftUI/UI
-///   threads are never blocked by inference or memory reclamation.
-/// - Coordinates `MemoryBudgetManager` utterance lifecycle (`beginUtterance()`, `finishUtteranceKVLifecycle()`)
-///   and per-utterance `ScratchBufferPool` reuse across jobs on the serial queue.
 public final class SerialSynthesisWorker<Pipeline: ModelFamilyPipeline>: @unchecked Sendable {
     public let pipeline: Pipeline
-
-    /// Dedicated serial background queue for all inference, G2P, and safe-point reclamation.
     public let inferenceQueue: DispatchQueue
 
     // Accessed exclusively on `inferenceQueue`.
     private let scratchPool: ScratchBufferPool
+    private let shutdownLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private var pressureObserverID: UUID?
 
-    /// Create a serial synthesis worker wrapping a statically specialized pipeline.
-    ///
-    /// - Parameters:
-    ///   - pipeline: Initialized ``ModelFamilyPipeline`` instance.
-    ///   - queueLabel: Optional custom `DispatchQueue` label.
     public init(
         pipeline: Pipeline,
         queueLabel: String = "com.gsvkit.inference.serial"
@@ -39,17 +26,30 @@ public final class SerialSynthesisWorker<Pipeline: ModelFamilyPipeline>: @unchec
             initialIOFloatCapacity: max(65536, vocoderSamples),
             initialIOInt32Capacity: 4096
         )
+
+        self.pressureObserverID = pipeline.memoryManager.monitor.addRisingEdgeHandler { [weak self] in
+            guard let self else { return }
+            self.inferenceQueue.async { [weak self] in
+                guard let self else { return }
+                self.drainPendingPressureOnInferenceQueue()
+            }
+        }
     }
 
-    /// Preload the default (or named) memory-mapped voice prompt on `inferenceQueue`.
-    ///
-    /// - Parameters:
-    ///   - voiceName: Optional voice prompt key; `nil` uses `manifest.voices.defaultVoice`.
-    /// - Throws: ``GSVError.voiceNotFound`` or ``GSVError.voicePromptIntegrityFailed``.
+    deinit {
+        if let observerID = pressureObserverID {
+            pipeline.memoryManager.monitor.removeRisingEdgeHandler(observerID)
+        }
+    }
+
     public func preloadVoice(named voiceName: String? = nil) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             inferenceQueue.async {
                 dispatchPrecondition(condition: .notOnQueue(.main))
+                if self.shutdownLock.withLock({ $0 }) {
+                    continuation.resume(throwing: GSVError.cancelled)
+                    return
+                }
                 do {
                     _ = try self.pipeline.voiceStore.loadPrompt(named: voiceName)
                     continuation.resume()
@@ -60,20 +60,32 @@ public final class SerialSynthesisWorker<Pipeline: ModelFamilyPipeline>: @unchec
         }
     }
 
-    /// Enqueue one streaming synthesis job onto `inferenceQueue`.
-    ///
-    /// If `cancellationToken` is already cancelled when this job reaches the head of `inferenceQueue`
-    /// (for example during rapid `A -> B -> A` preemption), returns ``GSVError.cancelled`` immediately.
-    ///
-    /// - Parameters:
-    ///   - text: Input text to tokenize and synthesize.
-    ///   - voiceName: Free-form voice prompt name (`nil` selects `manifest.voices.defaultVoice`).
-    ///   - utteranceID: Unique identifier for this utterance.
-    ///   - seed: Optional deterministic SplitMix64 seed for token sampling.
-    ///   - noiseSeed: Optional deterministic SplitMix64 seed for acoustic/CFM noise.
-    ///   - cancellationToken: Cooperative cancellation token checked at every safe point.
-    ///   - onChunkReady: Synchronous callback executed on `inferenceQueue` as each ``AudioChunk`` is ready.
-    ///   - completion: Completion handler invoked on `inferenceQueue` with ``SynthesisResult`` or error.
+    public func evictIdleCaches(level: CacheEvictionLevel) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            inferenceQueue.async {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                switch level {
+                case .softBuckets:
+                    self.pipeline.memoryManager.evictIdleCaches(level: level, scratchPool: self.scratchPool)
+                case .fullUnload:
+                    self.performFullUnloadOnInferenceQueue()
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    public func shutdownAndDrain() async {
+        shutdownLock.withLock { $0 = true }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            inferenceQueue.async {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                self.performFullUnloadOnInferenceQueue()
+                continuation.resume()
+            }
+        }
+    }
+
     public func enqueueSynthesis(
         text: String,
         voiceName: String? = nil,
@@ -81,17 +93,24 @@ public final class SerialSynthesisWorker<Pipeline: ModelFamilyPipeline>: @unchec
         seed: UInt64? = nil,
         noiseSeed: UInt64? = nil,
         cancellationToken: GSVCancellationToken,
+        onSynthesisStarted: (@Sendable () -> Void)? = nil,
         onChunkReady: @escaping @Sendable (AudioChunk) throws -> Void,
         completion: @escaping @Sendable (Result<SynthesisResult, Error>) -> Void
     ) {
         inferenceQueue.async {
             dispatchPrecondition(condition: .notOnQueue(.main))
+            if self.shutdownLock.withLock({ $0 }) {
+                completion(.failure(GSVError.cancelled))
+                return
+            }
+
             let startTime = DispatchTime.now().uptimeNanoseconds
             let memoryManager = self.pipeline.memoryManager
 
             do {
                 try cancellationToken.throwIfCancelled()
                 memoryManager.beginUtterance()
+                onSynthesisStarted?()
                 defer {
                     memoryManager.finishUtteranceKVLifecycle()
                 }
@@ -141,27 +160,21 @@ public final class SerialSynthesisWorker<Pipeline: ModelFamilyPipeline>: @unchec
                     totalSamples: totalSamples,
                     totalChunks: totalChunks,
                     segmentCount: segments.count,
-                    elapsedSeconds: Double(elapsedNs) / 1_000_000_000.0
+                    elapsedSeconds: Double(elapsedNs) / 1_000_000_000.0,
+                    truncatedSegmentCount: context.truncatedSegmentCount
                 )
                 completion(.success(result))
             } catch {
+                if error as? GSVError == .modelUnloadedOnMemoryPressure {
+                    self.pipeline.drainBackgroundWork()
+                    self.pipeline.voiceStore.clearCache()
+                    self.pipeline.backend.purgeExpiredCaches()
+                }
                 completion(.failure(error))
             }
         }
     }
 
-    /// Execute one serialized synthesis job using Swift structured `async throws`.
-    ///
-    /// - Parameters:
-    ///   - text: Input text to synthesize.
-    ///   - voiceName: Optional voice prompt name (`nil` uses `manifest.voices.defaultVoice`).
-    ///   - utteranceID: Unique identifier for this utterance.
-    ///   - seed: Optional deterministic sampler seed.
-    ///   - noiseSeed: Optional deterministic noise seed.
-    ///   - cancellationToken: Optional cooperative cancellation token.
-    ///   - onChunkReady: Optional streaming callback invoked on `inferenceQueue` per chunk.
-    /// - Returns: Completed ``SynthesisResult``.
-    /// - Throws: ``GSVError`` on cancellation, memory pressure, or pipeline failure.
     public func synthesize(
         text: String,
         voiceName: String? = nil,
@@ -169,7 +182,8 @@ public final class SerialSynthesisWorker<Pipeline: ModelFamilyPipeline>: @unchec
         seed: UInt64? = nil,
         noiseSeed: UInt64? = nil,
         cancellationToken: GSVCancellationToken = GSVCancellationToken(),
-        onChunkReady: (@Sendable (AudioChunk) throws -> Void)? = nil
+        onChunkReady: (@Sendable (AudioChunk) throws -> Void)? = nil,
+        onSynthesisStarted: (@Sendable () -> Void)? = nil
     ) async throws -> SynthesisResult {
         try await withCheckedThrowingContinuation { continuation in
             enqueueSynthesis(
@@ -179,6 +193,7 @@ public final class SerialSynthesisWorker<Pipeline: ModelFamilyPipeline>: @unchec
                 seed: seed,
                 noiseSeed: noiseSeed,
                 cancellationToken: cancellationToken,
+                onSynthesisStarted: onSynthesisStarted,
                 onChunkReady: { chunk in
                     try onChunkReady?(chunk)
                 },
@@ -187,5 +202,30 @@ public final class SerialSynthesisWorker<Pipeline: ModelFamilyPipeline>: @unchec
                 }
             )
         }
+    }
+
+    private func drainPendingPressureOnInferenceQueue() {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        guard pipeline.memoryManager.monitor.hasPendingPressure else { return }
+        let outcome = try? pipeline.memoryManager.drainPendingPressureInternal(
+            scratchPool: scratchPool,
+            cancellationToken: nil,
+            throwOnReleaseAll: false
+        )
+        if outcome?.triggeredFullUnload == true {
+            pipeline.drainBackgroundWork()
+            pipeline.voiceStore.clearCache()
+            pipeline.backend.purgeExpiredCaches()
+        }
+    }
+
+    private func performFullUnloadOnInferenceQueue() {
+        // Bump epoch and cancel prewarm first, wait for in-flight background prewarms to exit,
+        // then sweep again so no stale prewarm can repopulate caches after teardown.
+        pipeline.memoryManager.evictIdleCaches(level: .fullUnload, scratchPool: scratchPool)
+        pipeline.drainBackgroundWork()
+        pipeline.memoryManager.evictIdleCaches(level: .fullUnload, scratchPool: scratchPool)
+        pipeline.voiceStore.clearCache()
+        pipeline.backend.purgeExpiredCaches()
     }
 }

@@ -21,15 +21,47 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
         }
     }
 
+    private final class InFlightCompilation: @unchecked Sendable {
+        private let queue: DispatchQueue
+        private let resultBox: OSAllocatedUnfairLock<Result<URL, any Error>?>
+
+        init(work: @escaping @Sendable () -> Result<URL, any Error>) {
+            let serialQueue = DispatchQueue(label: "com.gsvkit.coreml.compile.\(UUID().uuidString)")
+            let box = OSAllocatedUnfairLock<Result<URL, any Error>?>(initialState: nil)
+            self.queue = serialQueue
+            self.resultBox = box
+            // Enqueue before exposing to waiters so every waiter's queue.sync {} barrier
+            // waits behind the single compilation with XNU Turnstile QoS inheritance.
+            serialQueue.async {
+                let outcome = work()
+                box.withLock { $0 = outcome }
+            }
+        }
+
+        func wait() -> Result<URL, any Error>? {
+            queue.sync {}
+            return resultBox.withLock { $0 }
+        }
+    }
+
     private struct CacheState {
         var compiledPackages: [String: URL] = [:]
+        var inFlightCompilations: [String: InFlightCompilation] = [:]
         var ownedTempDirectories: [URL] = []
         var stateModels: [String: WeakStateModelEntry] = [:]
+        var packageCompilationCount: Int = 0
     }
 
     private let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
+    private let packageCompiler: @Sendable (URL) throws -> URL
 
-    public init() {}
+    public init() {
+        self.packageCompiler = Self.compileModelSync
+    }
+
+    internal init(packageCompiler: @escaping @Sendable (URL) throws -> URL) {
+        self.packageCompiler = packageCompiler
+    }
 
     deinit {
         let dirs = cacheLock.withLock { $0.ownedTempDirectories }
@@ -49,6 +81,14 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
         cacheLock.withLock { state in
             state.stateModels.values.reduce(0) { $0 + ($1.model != nil ? 1 : 0) }
         }
+    }
+
+    internal var packageCompilationCountForTesting: Int {
+        cacheLock.withLock { $0.packageCompilationCount }
+    }
+
+    internal var inFlightCompilationCountForTesting: Int {
+        cacheLock.withLock { $0.inFlightCompilations.count }
     }
 
     public static func mlComputeUnits(for preference: ComputeUnitPreference) -> MLComputeUnits {
@@ -267,11 +307,54 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
 
         case .mlpackage:
             let key = artifactURL.path
-            if let cached = cacheLock.withLock({ $0.compiledPackages[key] }),
-               FileManager.default.fileExists(atPath: cached.path) {
-                return (cached, artifactURL)
+            enum Lookup {
+                case hit(URL)
+                case wait(InFlightCompilation)
             }
-            let compiledTempURL = try Self.compileModelSync(at: artifactURL)
+
+            let lookup: Lookup = cacheLock.withLock { state in
+                if let cached = state.compiledPackages[key] {
+                    if FileManager.default.fileExists(atPath: cached.path) {
+                        return .hit(cached)
+                    }
+                    state.compiledPackages.removeValue(forKey: key)
+                }
+                if let existing = state.inFlightCompilations[key] {
+                    return .wait(existing)
+                }
+                let inFlight = InFlightCompilation {
+                    self.compileAndStagePackage(at: artifactURL, cacheKey: key)
+                }
+                state.inFlightCompilations[key] = inFlight
+                return .wait(inFlight)
+            }
+
+            switch lookup {
+            case .hit(let cached):
+                return (cached, artifactURL)
+            case .wait(let inFlight):
+                guard let outcome = inFlight.wait() else {
+                    throw GSVError.backendFailure(
+                        "Core ML compilation returned no result for '\(artifactURL.lastPathComponent)'"
+                    )
+                }
+                switch outcome {
+                case .success(let finalURL):
+                    return (finalURL, artifactURL)
+                case .failure(let error):
+                    throw error
+                }
+            }
+
+        case .aimodel, .aimodelc:
+            throw GSVError.backendFailure("CoreMLBackend does not support artifact format '\(artifact.format.rawValue)'")
+        }
+    }
+
+    private func compileAndStagePackage(at artifactURL: URL, cacheKey: String) -> Result<URL, any Error> {
+        cacheLock.withLock { $0.packageCompilationCount += 1 }
+        do {
+            let compiledTempURL = try packageCompiler(artifactURL)
             let stagingDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("gsv-coreml-cache-\(UUID().uuidString)", isDirectory: true)
             let stableURL = stagingDir.appendingPathComponent(compiledTempURL.lastPathComponent, isDirectory: true)
@@ -283,20 +366,23 @@ public final class CoreMLBackend: InferenceBackend, @unchecked Sendable {
                 try? FileManager.default.removeItem(at: stagingDir)
                 throw GSVError.backendFailure("Failed to stage compiled Core ML package: \(error.localizedDescription)")
             }
-            let finalURL = cacheLock.withLock { state in
-                if let existing = state.compiledPackages[key],
+            let finalURL = cacheLock.withLock { state -> URL in
+                defer { state.inFlightCompilations.removeValue(forKey: cacheKey) }
+                if let existing = state.compiledPackages[cacheKey],
                    FileManager.default.fileExists(atPath: existing.path) {
                     try? FileManager.default.removeItem(at: stagingDir)
                     return existing
                 }
-                state.compiledPackages[key] = stableURL
+                state.compiledPackages[cacheKey] = stableURL
                 state.ownedTempDirectories.append(stagingDir)
                 return stableURL
             }
-            return (finalURL, artifactURL)
-
-        case .aimodel, .aimodelc:
-            throw GSVError.backendFailure("CoreMLBackend does not support artifact format '\(artifact.format.rawValue)'")
+            return .success(finalURL)
+        } catch {
+            cacheLock.withLock { state in
+                _ = state.inFlightCompilations.removeValue(forKey: cacheKey)
+            }
+            return .failure(error)
         }
     }
 

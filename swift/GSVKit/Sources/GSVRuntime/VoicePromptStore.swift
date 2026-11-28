@@ -271,8 +271,13 @@ public final class VoicePromptStore: @unchecked Sendable {
         }
     }
 
-    /// Release all cached memory-mapped voice prompt references so the OS can unmap unused pages.
     public func clearCache() {
-        cacheLock.withLock { $0.removeAll(keepingCapacity: false) }
+        // Move storage out of the lock so mapped Data handles are released outside cacheLock.
+        let evicted: [String: VoicePrompt] = cacheLock.withLock { cache in
+            var drained: [String: VoicePrompt] = [:]
+            swap(&drained, &cache)
+            return drained
+        }
+        _ = evicted
     }
 }

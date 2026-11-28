@@ -9,6 +9,7 @@ from typing import Any, Mapping, Sequence
 from gsv_apple import __version__
 from gsv_apple.cli.ab import register_ab_subparser
 from gsv_apple.cli.pipeline_ops import (
+    VoicePromptTooLongError,
     run_bundle,
     run_export,
     run_inspect,
@@ -320,6 +321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (
         OutputPathFirewallError,
         ContractValidationError,
+        VoicePromptTooLongError,
         PermissionError,
         FileNotFoundError,
         ValueError,
@@ -347,6 +349,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if as_json:
             print(json.dumps(outcome, indent=2, ensure_ascii=False))
         else:
+            for warn in outcome.get("warnings", ()):
+                msg = warn.get("message", str(warn)) if isinstance(warn, Mapping) else str(warn)
+                print(f"warning: {msg}", file=sys.stderr)
             print(_format_human(command, outcome))
         if outcome.get("ok") is False:
             return 1

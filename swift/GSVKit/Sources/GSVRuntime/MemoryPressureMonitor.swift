@@ -31,10 +31,9 @@ public final class MemoryPressureMonitor: @unchecked Sendable {
         static let critical: UInt8 = 1 << 2
     }
 
-    // Lock-free atomic bitmask (`Synchronization.Atomic`, macOS 15+ / iOS 18+) so hot safe points
-    // perform a single atomic load without acquiring any lock when no pressure is pending.
     @usableFromInline
     internal let pendingFlags = Atomic<UInt8>(0)
+    private let risingEdgeHandlers = OSAllocatedUnfairLock<[UUID: @Sendable () -> Void]>(initialState: [:])
     private let monitorQueue: DispatchQueue
     private let pressureSource: any DispatchSourceMemoryPressure
     private let availableMemoryOverride: (@Sendable () -> UInt64)?
@@ -172,25 +171,39 @@ public final class MemoryPressureMonitor: @unchecked Sendable {
         #endif
     }
 
-    /// Query current process physical resident footprint in bytes via Mach `task_info`.
-    ///
-    /// - Returns: Resident memory bytes, or `0` if the kernel query fails.
+    public func addRisingEdgeHandler(_ handler: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        risingEdgeHandlers.withLock { $0[id] = handler }
+        return id
+    }
+
+    public func removeRisingEdgeHandler(_ id: UUID) {
+        let removed: (@Sendable () -> Void)? = risingEdgeHandlers.withLock { $0.removeValue(forKey: id) }
+        _ = removed
+    }
+
     public static func currentResidentMemoryBytes() -> UInt64 {
-        var info = mach_task_basic_info()
+        // Use TASK_VM_INFO phys_footprint to match iOS Jetsam accounting rather than resident_size.
+        var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(
-            MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
         )
         let status = withUnsafeMutablePointer(to: &info) { infoPtr in
             infoPtr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rawPtr in
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), rawPtr, &count)
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rawPtr, &count)
             }
         }
         guard status == KERN_SUCCESS else { return 0 }
-        return UInt64(info.resident_size)
+        return UInt64(info.phys_footprint)
     }
 
     private func recordPendingFlag(_ bit: UInt8) {
-        _ = pendingFlags.bitwiseOr(bit, ordering: .releasing)
+        let previous = pendingFlags.bitwiseOr(bit, ordering: .acquiringAndReleasing).oldValue
+        guard previous == 0 && bit != 0 else { return }
+        let handlers = risingEdgeHandlers.withLock { Array($0.values) }
+        for handler in handlers {
+            handler()
+        }
     }
 
     #if !os(iOS)

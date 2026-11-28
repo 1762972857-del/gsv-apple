@@ -67,6 +67,7 @@ final class DemoSpeechViewModel: ObservableObject {
         let manifest: VoiceBundleManifest
         let frontend: AdaptiveJapaneseFrontend
         let memoryManager: MemoryBudgetManager<CoreMLBackend>
+        let worker: SerialSynthesisWorker<DemoPipeline>
     }
 
     private struct TargetPhoneBudget: Sendable, Equatable {
@@ -177,7 +178,7 @@ final class DemoSpeechViewModel: ObservableObject {
         }
 
         let budget = Self.computeTargetPhoneBudget(manifest: resources.manifest, voiceName: voice)
-        guard budget.maxTargetPhones > 0 else {
+        guard budget.maxTargetPhones >= DemoPipeline.minimumSafeTargetPhones else {
             stop()
             hasSufficientVoiceHeadroom = false
             phase = .error(
@@ -302,6 +303,7 @@ final class DemoSpeechViewModel: ObservableObject {
     }
 
     private func resetLoadedBundle(clearMetadata: Bool) {
+        let oldWorker = resources?.worker
         stop()
         lifecycle.cancelLoadTask()
         pipeline = nil
@@ -310,6 +312,11 @@ final class DemoSpeechViewModel: ObservableObject {
         currentMaxTargetPhones = nil
         hasSufficientVoiceHeadroom = false
         isRecoverableHeadroomFailure = false
+        if let oldWorker {
+            Task.detached(priority: .utility) {
+                await oldWorker.shutdownAndDrain()
+            }
+        }
         if clearMetadata {
             loadedBundleURL = nil
             loadedBundleName = nil
@@ -355,7 +362,7 @@ final class DemoSpeechViewModel: ObservableObject {
                     initialVoice = manifest.voices.defaultVoice
                 }
                 let budget = Self.computeTargetPhoneBudget(manifest: manifest, voiceName: initialVoice)
-                guard budget.maxTargetPhones > 0 else {
+                guard budget.maxTargetPhones >= DemoPipeline.minimumSafeTargetPhones else {
                     outcome = .failure(.insufficientHeadroom(manifest, initialVoice, budget))
                     await Self.deliverLoadOutcome(outcome, for: bundleURL, to: self)
                     return
@@ -392,7 +399,8 @@ final class DemoSpeechViewModel: ObservableObject {
                     bundleURL: bundleURL,
                     manifest: manifest,
                     frontend: frontend,
-                    memoryManager: memoryManager
+                    memoryManager: memoryManager,
+                    worker: worker
                 )
                 outcome = .success(
                     LoadedRuntime(
@@ -701,23 +709,13 @@ final class DemoSpeechViewModel: ObservableObject {
                 .max() ?? 0
         }
 
-        let minGenSteps: Int
-        switch manifest.pipeline {
-        case .vits(let cfg):
-            let maxAcoustic = cfg.acoustic.buckets.max() ?? 500
-            minGenSteps = min(64, max(16, maxAcoustic / 4))
-        case .cfm:
-            minGenSteps = 16
-        }
-
-        let computed = DemoPipeline.maxTargetPhones(
+        let computed = DemoPipeline.safeMaxTargetPhones(
             manifest: manifest,
             promptPhoneCount: promptPhones,
-            promptCodeCount: promptCodes,
-            minGenerationSteps: minGenSteps
+            promptCodeCount: promptCodes
         )
         return TargetPhoneBudget(
-            maxTargetPhones: min(500, computed),
+            maxTargetPhones: computed,
             promptPhoneCount: promptPhones,
             promptCodeCount: promptCodes
         )

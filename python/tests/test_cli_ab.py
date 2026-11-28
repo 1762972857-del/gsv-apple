@@ -1292,6 +1292,7 @@ class CliABTests(unittest.TestCase):
             manifest["artifacts"]["semantic"]["functions"] = ["prefill_256", "prefill_384", "step"]
             manifest["artifacts"]["semantic"]["state"]["kv_capacity"] = 1024
             manifest["pipeline"]["semantic"]["prefill_buckets"] = [256, 384]
+            manifest["pipeline"]["semantic"]["max_new_tokens"] = 1000
             manifest["artifacts"]["acoustic"]["functions"] = [
                 f"{fn}_{b}" for b in (64, 96, 128, 192) for fn in ("prior", "flow")
             ]
@@ -1301,11 +1302,20 @@ class CliABTests(unittest.TestCase):
             validate_manifest(manifest, bundle_dir=short_dir, verify_files=True)
             (short_dir / "bundle_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-            # Prompt has 4 phones + 4 codes = 8 -> min(192, 384-8, 1024-8-16) = 192.
+            # Prompt has 4 phones + 4 codes = 8 -> min(384-8, floor((1024-8)/3.5), floor(192/2.5), floor(1000/2.5)) = 76.
             budget = _compute_max_target_phones(manifest, "default")
-            self.assertEqual(budget, 192)
+            self.assertEqual(budget, 76)
 
-            # Resolve DEFAULT_AB_CASES (T1..T5) with real pyopenjtalk and verify T5 splits <= 192.
+            # Verify four-wall spec table values on balanced_dialogue-shaped manifest.
+            balanced = json.loads(json.dumps(manifest))
+            balanced["pipeline"]["semantic"]["prefill_buckets"] = [256, 384, 512, 640]
+            balanced["pipeline"]["acoustic"]["buckets"] = [96, 128, 192, 256, 384, 512]
+            for phones, codes, expected in ((85, 190, 204), (160, 290, 164), (230, 400, 10)):
+                balanced["voices"]["prompts"]["default"]["tensors"]["prompt_phone_ids"]["shape"] = [phones]
+                balanced["voices"]["prompts"]["default"]["tensors"]["prompt_codes"]["shape"] = [1, codes]
+                self.assertEqual(_compute_max_target_phones(balanced, "default"), expected)
+
+            # Resolve DEFAULT_AB_CASES (T1..T5) with real pyopenjtalk and verify T5 splits <= 76.
             segs_list, meta = _resolve_case_segments_for_bundle(
                 DEFAULT_AB_CASES,
                 bundle_dir=short_dir,
@@ -1313,16 +1323,16 @@ class CliABTests(unittest.TestCase):
                 voice_name="default",
             )
             self.assertTrue(meta["used_frontend"])
-            self.assertEqual(meta["max_target_phones"], 192)
+            self.assertEqual(meta["max_target_phones"], 76)
             self.assertFalse(meta["bundle_dict_used"])
             self.assertFalse(meta["bundle_user_dict_used"])
             self.assertEqual(len(segs_list), 5)
-            # T5 (index 4) has >192 phones unsplit, so it must split into >= 2 segments all <= 192.
+            # T5 (index 4) has >76 phones unsplit, so it must split into >= 2 segments all <= 76.
             self.assertGreaterEqual(len(segs_list[4]), 2)
             for case_segs in segs_list:
                 for seg in case_segs:
                     self.assertGreater(len(seg), 0)
-                    self.assertLessEqual(len(seg), 192)
+                    self.assertLessEqual(len(seg), 76)
 
             # Exhausted budget (ref_total >= max_prefill) must fail clearly.
             exhausted = json.loads(json.dumps(manifest))
@@ -1365,7 +1375,7 @@ class CliABTests(unittest.TestCase):
             self.assertEqual(len(captured_kwargs), 1)
             self.assertEqual(captured_kwargs[0]["dict_dir"], bundle_dict.resolve())
             self.assertEqual(captured_kwargs[0]["user_dict"], bundle_user_dict.resolve())
-            self.assertEqual(captured_kwargs[0]["max_target_phones"], 192)
+            self.assertEqual(captured_kwargs[0]["max_target_phones"], 76)
             self.assertTrue(meta_fwd["bundle_dict_used"])
             self.assertTrue(meta_fwd["bundle_user_dict_used"])
             # Precomputed phone_ids stay verbatim.
