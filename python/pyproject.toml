@@ -20,6 +20,9 @@ dev = [
     "jsonschema>=4.20",
 ]
 
+[project.scripts]
+gsv-apple = "gsv_apple.cli.main:main"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["gsv_apple*"]
