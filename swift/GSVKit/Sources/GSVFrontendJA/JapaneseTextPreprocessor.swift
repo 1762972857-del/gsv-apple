@@ -265,6 +265,22 @@ public struct JapaneseTextPreprocessor: Sendable {
         return Self.replaceConsecutivePunctuation(collapsed, punctSet: Self.normPunctSet)
     }
 
+    private static let smallOrProlongedSet: Set<Unicode.Scalar> = Set(
+        "\u{3041}\u{3043}\u{3045}\u{3047}\u{3049}\u{3063}\u{3083}\u{3085}\u{3087}\u{308E}\u{30A1}\u{30A3}\u{30A5}\u{30A7}\u{30A9}\u{30C3}\u{30E3}\u{30E5}\u{30E7}\u{30EE}\u{30F5}\u{30F6}\u{30FC}".unicodeScalars
+    )
+    private static let particleSet: Set<Unicode.Scalar> = Set(
+        "\u{306F}\u{304C}\u{3092}\u{306B}\u{3067}\u{3068}\u{306E}\u{3078}\u{3082}\u{3084}".unicodeScalars
+    )
+
+    private enum ScalarClass {
+        case katakana
+        case hiragana
+        case kanji
+        case digit
+        case asciiLetter
+        case other
+    }
+
     public func splitForOpenJTalk(_ normText: String) -> (chunks: [String], marks: [String]) {
         var text = normText
         for item in Self.symbolsToJapanese {
@@ -272,13 +288,17 @@ public struct JapaneseTextPreprocessor: Sendable {
         }
         text = text.lowercased()
 
-        // Mirrors Python re.split(marks_re, text) + re.findall(marks_re, text).
+        // Keep decimal points inside the chunk (normalizing full-width U+FF0E to ".") so OpenJTalk reads "ten".
+        let scalars = Array(text.unicodeScalars)
         var chunks: [String] = []
         var marks: [String] = []
         var current = ""
-        for scalar in text.unicodeScalars {
+        for i in 0..<scalars.count {
+            let scalar = scalars[i]
             if Self.isJapaneseOrAlnumCharacter(scalar) {
                 current.unicodeScalars.append(scalar)
+            } else if Self.isDecimalPoint(at: i, in: scalars) {
+                current.unicodeScalars.append(".")
             } else {
                 chunks.append(current)
                 current = ""
@@ -308,6 +328,143 @@ public struct JapaneseTextPreprocessor: Sendable {
         return clauses
     }
 
+    public static func mergeNonSubstantiveClauses(_ clauses: [String]) -> [String] {
+        var merged: [String] = []
+        var pendingPrefix = ""
+        for clause in clauses {
+            if clause.unicodeScalars.contains(where: { isJapaneseOrAlnumCharacter($0) }) {
+                merged.append(pendingPrefix + clause)
+                pendingPrefix = ""
+            } else if !merged.isEmpty {
+                merged[merged.count - 1] += clause
+            } else {
+                pendingPrefix += clause
+            }
+        }
+        if !pendingPrefix.isEmpty {
+            merged.append(pendingPrefix)
+        }
+        return merged
+    }
+
+    public static func isDecimalPoint(at index: Int, in scalars: [Unicode.Scalar]) -> Bool {
+        guard index > 0 && index + 1 < scalars.count else {
+            return false
+        }
+        let v = scalars[index].value
+        return (v == 0x002E || v == 0xFF0E)
+            && isDecimalDigit(scalars[index - 1])
+            && isDecimalDigit(scalars[index + 1])
+    }
+
+    public static func chooseNaturalSplitIndex(_ scalars: [Unicode.Scalar]) -> Int {
+        let count = scalars.count
+        if count <= 1 {
+            return 0
+        }
+        let mid = count / 2
+        var classes: [ScalarClass] = []
+        classes.reserveCapacity(count)
+        var firstContent = count
+        var lastContent = -1
+        for i in 0..<count {
+            let cls = classifyScalar(at: i, in: scalars)
+            classes.append(cls)
+            if cls != .other {
+                if firstContent == count {
+                    firstContent = i
+                }
+                lastContent = i
+            }
+        }
+
+        var tier1a: [Int] = []
+        var tier1b: [Int] = []
+        var tier2: [Int] = []
+        var tier3: [Int] = []
+        var tier4NonSmall: [Int] = []
+
+        for i in 1..<count {
+            let leftClass = classes[i - 1]
+            let rightClass = classes[i]
+            let isSmall = smallOrProlongedSet.contains(scalars[i])
+            if !isSmall {
+                tier4NonSmall.append(i)
+            }
+            let inAtomicRun = (leftClass == .katakana && rightClass == .katakana)
+                || (leftClass == .digit && rightClass == .digit)
+                || (leftClass == .asciiLetter && rightClass == .asciiLetter)
+                || isSmall
+            if inAtomicRun {
+                continue
+            }
+            // Avoid peeling off pure-punctuation/whitespace orphans in natural tiers.
+            if !(firstContent < i && i <= lastContent) {
+                continue
+            }
+            if particleSet.contains(scalars[i - 1]) {
+                if rightClass == .kanji || rightClass == .katakana || rightClass == .digit || rightClass == .asciiLetter {
+                    tier1a.append(i)
+                }
+                tier1b.append(i)
+            }
+            if leftClass != rightClass {
+                tier2.append(i)
+            }
+            tier3.append(i)
+        }
+
+        func pickClosest(_ candidates: [Int]) -> Int? {
+            guard var best = candidates.first else { return nil }
+            var bestDist = abs(best - mid)
+            for candidate in candidates.dropFirst() {
+                let dist = abs(candidate - mid)
+                if dist < bestDist || (dist == bestDist && candidate < best) {
+                    best = candidate
+                    bestDist = dist
+                }
+            }
+            return best
+        }
+
+        for tier in [tier1a, tier1b, tier2, tier3, tier4NonSmall] {
+            if let chosen = pickClosest(tier) {
+                return chosen
+            }
+        }
+        return mid
+    }
+
+    private static func isDecimalDigit(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        return (v >= 0x30 && v <= 0x39) || (v >= 0xFF10 && v <= 0xFF19)
+    }
+
+    private static func classifyScalar(at index: Int, in scalars: [Unicode.Scalar]) -> ScalarClass {
+        let scalar = scalars[index]
+        let v = scalar.value
+        if (v >= 0x30A1 && v <= 0x30FA) || v == 0x30FC || (v >= 0xFF66 && v <= 0xFF9D) {
+            return .katakana
+        }
+        if v >= 0x3041 && v <= 0x3096 {
+            return .hiragana
+        }
+        if v == 0x3005 || (v >= 0x4E00 && v <= 0x9FFF) {
+            return .kanji
+        }
+        if isDecimalDigit(scalar) || isDecimalPoint(at: index, in: scalars) {
+            return .digit
+        }
+        if (v >= 0x41 && v <= 0x5A)
+            || (v >= 0x61 && v <= 0x7A)
+            || (v >= 0xFF21 && v <= 0xFF3A)
+            || (v >= 0xFF41 && v <= 0xFF5A)
+        {
+            return .asciiLetter
+        }
+        return .other
+    }
+
     private static func trimLeadingAndTrailingNewlines(_ text: String) -> String {
         let scalars = Array(text.unicodeScalars)
         var start = 0
@@ -325,11 +482,13 @@ public struct JapaneseTextPreprocessor: Sendable {
     }
 
     private static func replaceConsecutivePunctuation(_ text: String, punctSet: Set<Unicode.Scalar>) -> String {
+        let scalars = Array(text.unicodeScalars)
         var out = String.UnicodeScalarView()
-        out.reserveCapacity(text.unicodeScalars.count)
+        out.reserveCapacity(scalars.count)
         var inRun = false
-        for scalar in text.unicodeScalars {
-            if punctSet.contains(scalar) {
+        for i in 0..<scalars.count {
+            let scalar = scalars[i]
+            if !isDecimalPoint(at: i, in: scalars) && punctSet.contains(scalar) {
                 if !inRun {
                     out.append(scalar)
                     inRun = true
@@ -343,9 +502,11 @@ public struct JapaneseTextPreprocessor: Sendable {
     }
 
     private static func getFirstClause(_ text: String) -> String {
+        let scalars = Array(text.unicodeScalars)
         var prefix = String.UnicodeScalarView()
-        for scalar in text.unicodeScalars {
-            if splitsSet.contains(scalar) {
+        for i in 0..<scalars.count {
+            let scalar = scalars[i]
+            if !isDecimalPoint(at: i, in: scalars) && splitsSet.contains(scalar) {
                 break
             }
             prefix.append(scalar)
@@ -395,10 +556,12 @@ public struct JapaneseTextPreprocessor: Sendable {
     }
 
     private static func splitBigText(_ text: String, maxLen: Int) -> [String] {
+        let scalars = Array(text.unicodeScalars)
         var parts: [String] = []
         var buf = String.UnicodeScalarView()
-        for scalar in text.unicodeScalars {
-            if splitsSet.contains(scalar) {
+        for i in 0..<scalars.count {
+            let scalar = scalars[i]
+            if !isDecimalPoint(at: i, in: scalars) && splitsSet.contains(scalar) {
                 parts.append(String(buf))
                 buf.removeAll(keepingCapacity: true)
                 parts.append(String(scalar))

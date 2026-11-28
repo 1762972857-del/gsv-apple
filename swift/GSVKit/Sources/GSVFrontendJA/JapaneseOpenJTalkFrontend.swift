@@ -118,11 +118,13 @@ public final class JapaneseOpenJTalkFrontend: TextFrontend, @unchecked Sendable 
         let subLimit = min(limit, 240)
         let delimiterGroups = [
             "\u{3002}\u{FF01}\u{FF1F}!?",
-            "\u{3001}\u{FF0C},",
+            "\u{3001}\u{FF0C},;\u{FF1B}:\u{FF1A}",
+            " \u{3000}\u{FF09})\u{300D}\u{300F}\u{3011}",
         ]
 
         for delims in delimiterGroups {
-            let clauses = JapaneseTextPreprocessor.splitKeepingDelimiters(segmentText, delimiters: delims)
+            let rawClauses = JapaneseTextPreprocessor.splitKeepingDelimiters(segmentText, delimiters: delims)
+            let clauses = JapaneseTextPreprocessor.mergeNonSubstantiveClauses(rawClauses)
             if clauses.count > 1 {
                 var result: [JapaneseG2PResult] = []
                 var currentText = ""
@@ -152,9 +154,9 @@ public final class JapaneseOpenJTalkFrontend: TextFrontend, @unchecked Sendable 
                 "Single character produces \(g2p.phoneIDs.count) phones > maxTargetPhones=\(limit)"
             )
         }
-        let mid = scalars.count / 2
-        let leftText = String(String.UnicodeScalarView(scalars[0..<mid]))
-        let rightText = String(String.UnicodeScalarView(scalars[mid..<scalars.count]))
+        let splitIndex = JapaneseTextPreprocessor.chooseNaturalSplitIndex(scalars)
+        let leftText = String(String.UnicodeScalarView(scalars[0..<splitIndex]))
+        let rightText = String(String.UnicodeScalarView(scalars[splitIndex..<scalars.count]))
         let left = try subsplitIfOversized(leftText, limit: subLimit)
         let right = try subsplitIfOversized(rightText, limit: subLimit)
         return left + right

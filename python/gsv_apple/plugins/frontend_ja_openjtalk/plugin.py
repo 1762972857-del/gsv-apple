@@ -214,11 +214,110 @@ def apply_ascii_acronym_prepass(text: str) -> str:
     return _ASCII_RUN_RE.sub(_spell, result)
 
 
+_SMALL_OR_PROLONGED: frozenset[str] = frozenset(
+    "\u3041\u3043\u3045\u3047\u3049\u3063\u3083\u3085\u3087\u308e"
+    "\u30a1\u30a3\u30a5\u30a7\u30a9\u30c3\u30e3\u30e5\u30e7\u30ee\u30f5\u30f6\u30fc"
+)
+_PARTICLES: frozenset[str] = frozenset(
+    "\u306f\u304c\u3092\u306b\u3067\u3068\u306e\u3078\u3082\u3084"
+)
+
+
+def _is_decimal_digit(ch: str) -> bool:
+    v = ord(ch)
+    return (0x30 <= v <= 0x39) or (0xFF10 <= v <= 0xFF19)
+
+
+def is_decimal_point(text: str, idx: int) -> bool:
+    if idx <= 0 or idx + 1 >= len(text):
+        return False
+    v = ord(text[idx])
+    return (
+        (v == 0x002E or v == 0xFF0E)
+        and _is_decimal_digit(text[idx - 1])
+        and _is_decimal_digit(text[idx + 1])
+    )
+
+
+def _classify_scalar(text: str, idx: int) -> str:
+    ch = text[idx]
+    v = ord(ch)
+    if (0x30A1 <= v <= 0x30FA) or v == 0x30FC or (0xFF66 <= v <= 0xFF9D):
+        return "katakana"
+    if 0x3041 <= v <= 0x3096:
+        return "hiragana"
+    if v == 0x3005 or (0x4E00 <= v <= 0x9FFF):
+        return "kanji"
+    if _is_decimal_digit(ch) or is_decimal_point(text, idx):
+        return "digit"
+    if (
+        (0x41 <= v <= 0x5A)
+        or (0x61 <= v <= 0x7A)
+        or (0xFF21 <= v <= 0xFF3A)
+        or (0xFF41 <= v <= 0xFF5A)
+    ):
+        return "asciiLetter"
+    return "other"
+
+
+def choose_natural_split_index(text: str) -> int:
+    count = len(text)
+    if count <= 1:
+        return 0
+    mid = count // 2
+    classes: list[str] = []
+    first_content = count
+    last_content = -1
+    for i in range(count):
+        cls = _classify_scalar(text, i)
+        classes.append(cls)
+        if cls != "other":
+            if first_content == count:
+                first_content = i
+            last_content = i
+
+    tier1a: list[int] = []
+    tier1b: list[int] = []
+    tier2: list[int] = []
+    tier3: list[int] = []
+    tier4_non_small: list[int] = []
+
+    for i in range(1, count):
+        left_cls = classes[i - 1]
+        right_cls = classes[i]
+        is_small = text[i] in _SMALL_OR_PROLONGED
+        if not is_small:
+            tier4_non_small.append(i)
+        in_atomic = (
+            (left_cls == "katakana" and right_cls == "katakana")
+            or (left_cls == "digit" and right_cls == "digit")
+            or (left_cls == "asciiLetter" and right_cls == "asciiLetter")
+            or is_small
+        )
+        if in_atomic:
+            continue
+        # Avoid peeling off pure-punctuation/whitespace orphans in natural tiers.
+        if not (first_content < i <= last_content):
+            continue
+        if text[i - 1] in _PARTICLES:
+            if right_cls in ("kanji", "katakana", "digit", "asciiLetter"):
+                tier1a.append(i)
+            tier1b.append(i)
+        if left_cls != right_cls:
+            tier2.append(i)
+        tier3.append(i)
+
+    for tier in (tier1a, tier1b, tier2, tier3, tier4_non_small):
+        if tier:
+            return min(tier, key=lambda idx: (abs(idx - mid), idx))
+    return mid
+
+
 def _replace_consecutive_punctuation(text: str, punct_set: frozenset[str]) -> str:
     out: list[str] = []
     in_run = False
-    for ch in text:
-        if ch in punct_set:
+    for idx, ch in enumerate(text):
+        if not is_decimal_point(text, idx) and ch in punct_set:
             if not in_run:
                 out.append(ch)
                 in_run = True
@@ -230,8 +329,8 @@ def _replace_consecutive_punctuation(text: str, punct_set: frozenset[str]) -> st
 
 def _get_first_clause(text: str) -> str:
     buf: list[str] = []
-    for ch in text:
-        if ch in _SPLITS_SET:
+    for idx, ch in enumerate(text):
+        if not is_decimal_point(text, idx) and ch in _SPLITS_SET:
             break
         buf.append(ch)
     return "".join(buf).strip()
@@ -258,8 +357,8 @@ def _merge_short_text_in_array(texts: Sequence[str], threshold: int) -> list[str
 def _split_big_text(text: str, max_len: int) -> list[str]:
     parts: list[str] = []
     buf: list[str] = []
-    for ch in text:
-        if ch in _SPLITS_SET:
+    for idx, ch in enumerate(text):
+        if not is_decimal_point(text, idx) and ch in _SPLITS_SET:
             parts.append("".join(buf))
             buf.clear()
             parts.append(ch)
@@ -359,12 +458,15 @@ def split_for_openjtalk(norm_text: str) -> tuple[list[str], list[str]]:
         text = text.replace(pat, rep)
     text = text.lower()
 
+    # Keep decimal points inside the chunk (normalizing full-width U+FF0E to ".") so OpenJTalk reads "ten".
     chunks: list[str] = []
     marks: list[str] = []
     buf: list[str] = []
-    for ch in text:
+    for idx, ch in enumerate(text):
         if _is_ja_or_alnum(ch):
             buf.append(ch)
+        elif is_decimal_point(text, idx):
+            buf.append(".")
         else:
             chunks.append("".join(buf))
             buf.clear()
@@ -389,6 +491,22 @@ def _split_keeping_delimiters(text: str, delimiters: str) -> list[str]:
         if candidate.strip():
             clauses.append(candidate)
     return clauses
+
+
+def _merge_non_substantive_clauses(clauses: Sequence[str]) -> list[str]:
+    merged: list[str] = []
+    pending_prefix = ""
+    for clause in clauses:
+        if any(_is_ja_or_alnum(ch) for ch in clause):
+            merged.append(pending_prefix + clause)
+            pending_prefix = ""
+        elif merged:
+            merged[-1] += clause
+        else:
+            pending_prefix += clause
+    if pending_prefix:
+        merged.append(pending_prefix)
+    return merged
 
 
 def _numeric_feature(pattern: re.Pattern[str], text: str) -> int:
@@ -539,8 +657,12 @@ class JapaneseOpenJTalkFrontendPlugin:
             return [(norm_text, phone_ids)]
 
         sub_limit = min(limit, 240)
-        for delims in ("\u3002\uff01\uff1f!?", "\u3001\uff0c,"):
-            clauses = _split_keeping_delimiters(segment_text, delims)
+        for delims in (
+            "\u3002\uff01\uff1f!?",
+            "\u3001\uff0c,;\uff1b:\uff1a",
+            " \u3000\uff09)\u300d\u300f\u3011",
+        ):
+            clauses = _merge_non_substantive_clauses(_split_keeping_delimiters(segment_text, delims))
             if len(clauses) > 1:
                 result: list[tuple[str, list[int]]] = []
                 current = ""
@@ -563,10 +685,10 @@ class JapaneseOpenJTalkFrontendPlugin:
             raise ValueError(
                 f"Single character produces {len(phone_ids)} phones > max_target_phones={limit}"
             )
-        mid = len(segment_text) // 2
-        return self._subsplit_if_oversized(segment_text[:mid], sub_limit) + self._subsplit_if_oversized(
-            segment_text[mid:], sub_limit
-        )
+        split_idx = choose_natural_split_index(segment_text)
+        return self._subsplit_if_oversized(
+            segment_text[:split_idx], sub_limit
+        ) + self._subsplit_if_oversized(segment_text[split_idx:], sub_limit)
 
     def text_to_segments(
         self,
