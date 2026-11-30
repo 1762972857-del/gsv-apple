@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 VENDOR_DIR="${GSV_VENDOR_DIR:-${REPO_ROOT}/swift/GSVKit/Vendor}"
 VENDOR_LINK="${VENDOR_DIR}/OpenJTalk.xcframework"
-PACKAGE_SWIFT_PATH="${GSV_PACKAGE_SWIFT_PATH:-${REPO_ROOT}/swift/GSVKit/Package.swift}"
+PACKAGE_SWIFT_PATH="${GSV_PACKAGE_SWIFT_PATH:-${REPO_ROOT}/Package.swift}"
 SWIFTPM_MANIFEST_DB="${GSV_SWIFTPM_MANIFEST_DB:-${HOME}/Library/Caches/org.swift.swiftpm/manifests/manifest.db}"
 SWIFTPM_SQLITE_TIMEOUT_SEC="${GSV_SWIFTPM_SQLITE_TIMEOUT_SEC:-5.0}"
 

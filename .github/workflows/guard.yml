@@ -49,4 +49,14 @@ jobs:
       - name: Run Python core unit tests
         env:
           PYTHONPATH: python
-        run: python3 -m unittest discover -s python/tests -v
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -B -m unittest -v \
+            python/tests/test_contract.py \
+            python/tests/test_guard.py \
+            python/tests/test_import_boundary.py \
+            python/tests/test_metrics.py \
+            python/tests/test_planners.py \
+            python/tests/test_process_runner.py \
+            python/tests/test_build_openjtalk.py \
+            python/tests/test_frontend_ja_python.py

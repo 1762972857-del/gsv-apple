@@ -23,6 +23,11 @@ dev = [
 [project.scripts]
 gsv-apple = "gsv_apple.cli.main:main"
 
+[project.urls]
+Homepage = "https://github.com/1762972857-del/gsv-apple"
+Repository = "https://github.com/1762972857-del/gsv-apple"
+Issues = "https://github.com/1762972857-del/gsv-apple/issues"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["gsv_apple*"]

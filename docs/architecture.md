@@ -1,6 +1,6 @@
 # gsv-apple 架构蓝图：让 GPT-SoVITS 声音在 Apple 芯片上跑到极致
 
-日期：2026-11-24 · 状态：**M0 合同与 M2 基线已实现**（已落地 schema、策略预设、零权重守卫、MIT `LICENSE`/`NOTICE`、Python/Swift 核心基线及 [ADR-0001](adr/0001-gsvaudio-host-session-and-pcm-stream.md)；真实权重导出与端到端插件按 M1/M3 推进）· 规则手册：[AGENTS.md](../AGENTS.md) · 项目简介：[README.md](../README.md)
+日期：2026-11-30 · 状态：**v0.1.0 准备中（M0 合同、M1 导出工厂、M2 运行时基线、M3 Swift 端到端链路、`gsv-apple` CLI + 盲听 A/B 及 iPhone `GSVDemoApp` 已落地）**（含 [ADR-0001](adr/0001-gsvaudio-host-session-and-pcm-stream.md) 与 [ADR-0002](adr/0002-gsvruntime-memory-lifecycle-singleflight-and-truncation.md)；Studio 本地 WebUI 与 M4 `coreai`/`gsv-cfm` 持续推进中）· 规则手册：[AGENTS.md](../AGENTS.md) · 项目简介：[README.md](../README.md)
 
 > [!IMPORTANT]
 > **设计立场：执行效率第一。** 所有架构决定都以 Apple 芯片上的**延迟、内存和能耗**为唯一裁判。我们不为了"代码更好懂"而牺牲运行效率；先把它做到最快、最省，再用这份文档把原理讲清楚。
@@ -465,27 +465,35 @@ PyTorch 与原生 Apple 运行时同在一个进程会触发已记录的 GIL 问
 
 ```text
 gsv-apple/
-├── AGENTS.md  README.md  LICENSE (MIT, planned)  NOTICE (planned)
+├── AGENTS.md  README.md  LICENSE (MIT)  NOTICE  Package.swift
 ├── .gitignore
-├── docs/architecture.md           # this file; docs/contract/, docs/adr/ planned
+├── .github/workflows/             # guard.yml, release-openjtalk.yml
+├── docs/
+│   ├── architecture.md            # this file
+│   └── adr/                       # ADR-0001, ADR-0002
 ├── schemas/
 │   ├── voicebundle-1.schema.json
 │   └── export-policy-1.schema.json
 ├── policies/presets/              # short_interactive / balanced_dialogue / low_memory_iphone
-├── python/gsv_apple/              # planned
+├── python/gsv_apple/
 │   ├── core/                      # IMMUTABLE BASE: no torch / coremltools / plugins
-│   ├── plugins/{family_vits,family_cfm,backend_coreml,backend_coreai,frontend_ja_openjtalk}/
-│   ├── cli/                       # inspect / plan / export / verify / bundle
-│   └── studio/                    # local WebUI: wizard + bucket planner + blind A/B room
-├── swift/GSVKit/                  # planned
-│   └── Sources/
-│       ├── GSVRuntime/  GSVAudio/          # IMMUTABLE BASE: no CoreML / CoreAI
-│       ├── GSVBackendCoreML/  GSVBackendCoreAI/
-│       ├── GSVFamilyVITS/  GSVFamilyCFM/
-│       ├── GSVFrontendJA/                  # binary target fetched + sha256-verified
-│       └── GSVTestSupport/                 # MockBackend, allocation counters
+│   ├── plugins/{family_vits,backend_coreml,frontend_ja_openjtalk}/  # family_cfm, backend_coreai planned
+│   ├── cli/                       # inspect / plan / export / verify / bundle / ab
+│   └── studio/                    # planned: local WebUI (wizard + bucket planner + blind A/B room)
+├── swift/GSVKit/                  # Package.swift lives at repo root for SwiftPM consumption
+│   ├── Sources/
+│   │   ├── GSVRuntime/  GSVAudio/          # IMMUTABLE BASE: no CoreML / CoreAI
+│   │   ├── GSVKit/                         # umbrella base library
+│   │   ├── GSVBackendCoreML/               # GSVBackendCoreAI planned
+│   │   ├── GSVFamilyVITS/                  # GSVFamilyCFM planned
+│   │   ├── GSVFrontendJA/                  # OpenJTalk.xcframework binary target
+│   │   └── GSVTestSupport/                 # MockBackend, allocation counters
+│   └── Tests/
+├── examples/GSVDemoApp/           # zero-weight iPhone SwiftUI verification app
 ├── skills/gsv-apple/SKILL.md      # planned: drives the same CLI + policy YAML
-└── tools/guard/                   # planned: stdlib-only zero-weight scanner
+└── tools/
+    ├── guard/                     # stdlib-only zero-weight / host-path / team-ID scanner
+    └── build_openjtalk.sh         # builds OpenJTalk.xcframework + verifies naist-jdic
 ```
 
 ---

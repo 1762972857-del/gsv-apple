@@ -199,6 +199,72 @@ class GuardScannerTest(unittest.TestCase):
             findings = guard_scan.scan_directory(root, guard_scan.GuardConfig())
             self.assertEqual([f.rule for f in findings], ["git_lfs_forbidden"])
 
+    def test_xcode_development_team_guard(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gsv_guard_team_") as tmp:
+            root = pathlib.Path(tmp)
+            (root / "ok.pbxproj").write_text(
+                "\n".join(
+                    [
+                        '// DEVELOPMENT_TEAM = ABC1234567;',
+                        '/* DEVELOPMENT_TEAM = ABC1234567; */',
+                        'DEVELOPMENT_TEAM = "";',
+                        'DEVELOPMENT_TEAM = ;',
+                        'DEVELOPMENT_TEAM = ""; // local override',
+                        'DEVELOPMENT_TEAM = "$(GSV_DEV_TEAM)";',
+                        '"DEVELOPMENT_TEAM[sdk=iphoneos*]" = "${TEAM_ID}";',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (root / "ok.xcconfig").write_text(
+                "\n".join(
+                    [
+                        "// DEVELOPMENT_TEAM = TEAM123456",
+                        "DEVELOPMENT_TEAM =",
+                        "DEVELOPMENT_TEAM = ",
+                        "DEVELOPMENT_TEAM = $(inherited)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (root / "notes.md").write_text("DEVELOPMENT_TEAM = ABC1234567\n", encoding="utf-8")
+            (root / "bad.pbxproj").write_text(
+                "\n".join(
+                    [
+                        "\t\t\t\tDEVELOPMENT_TEAM = ABC1234567;",
+                        '\t\t\t\tDEVELOPMENT_TEAM = "DEF9876543";',
+                        '\t\t\t\t"DEVELOPMENT_TEAM[sdk=iphoneos*]" = "XYZ1111111";',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (root / "bad.xcconfig").write_text(
+                "\n".join(
+                    [
+                        "DEVELOPMENT_TEAM = TEAM123456",
+                        "DEVELOPMENT_TEAM = TEAM654321 // personal team",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            findings = guard_scan.scan_directory(root, guard_scan.GuardConfig())
+            by_path: dict[str, list[str]] = {}
+            for finding in findings:
+                by_path.setdefault(finding.path, []).append(finding.rule)
+
+            self.assertEqual(
+                by_path,
+                {
+                    "bad.pbxproj": ["xcode_development_team"] * 3,
+                    "bad.xcconfig": ["xcode_development_team"] * 2,
+                },
+            )
+
     def test_staged_and_history_git_modes(self) -> None:
         """`scan_staged` and `scan_history` catch disguised payloads in git blobs."""
         with tempfile.TemporaryDirectory(prefix="gsv_guard_git_") as tmp:

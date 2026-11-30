@@ -220,6 +220,10 @@ HOST_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 MIL_PROGRAM_RE = re.compile(rb"^\s*program\(\s*\d+\.\d+\s*\)")
 LFS_FILTER_RE = re.compile(r"(?i)\bfilter\s*=\s*lfs\b")
+XCODE_DEV_TEAM_RE = re.compile(
+    r'^\s*(?:"DEVELOPMENT_TEAM(?:\[[^\]]*\])?"|DEVELOPMENT_TEAM(?:\[[^\]]*\])?)\s*=\s*(.*)$'
+)
+XCODE_VAR_REF_RE = re.compile(r"^(?:\$\([^)]+\)|\$\{[^}]+\})+$")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -563,7 +567,8 @@ def check_text_content(relpath: str, data: bytes) -> list[Finding]:
     except UnicodeDecodeError:
         return findings
 
-    if pathlib.PurePosixPath(relpath).name == ".gitattributes":
+    posix_path = pathlib.PurePosixPath(relpath)
+    if posix_path.name == ".gitattributes":
         for lineno, line in enumerate(text.splitlines(), start=1):
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
@@ -576,6 +581,30 @@ def check_text_content(relpath: str, data: bytes) -> list[Finding]:
                         detail=f"Line {lineno}: Git LFS filter=lfs is forbidden",
                     )
                 )
+
+    if posix_path.suffix.lower() in {".pbxproj", ".xcconfig"}:
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("//") or stripped.startswith("/*"):
+                continue
+            match = XCODE_DEV_TEAM_RE.match(stripped)
+            if match is None:
+                continue
+            rhs = re.sub(r"\s*//.*$", "", match.group(1)).strip()
+            rhs = re.sub(r"\s*/\*.*?\*/\s*$", "", rhs).strip()
+            if rhs.endswith(";"):
+                rhs = rhs[:-1].strip()
+            if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in {'"', "'"}:
+                rhs = rhs[1:-1].strip()
+            if not rhs or XCODE_VAR_REF_RE.fullmatch(rhs):
+                continue
+            findings.append(
+                Finding(
+                    rule="xcode_development_team",
+                    path=relpath,
+                    detail=f"Line {lineno}: non-empty DEVELOPMENT_TEAM assignment is forbidden",
+                )
+            )
 
     for lineno, line in enumerate(text.splitlines(), start=1):
         for kind, pattern in HOST_PATH_PATTERNS:

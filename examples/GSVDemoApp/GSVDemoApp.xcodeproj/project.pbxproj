@@ -136,7 +136,7 @@
 			);
 			mainGroup = B40000000000000000000001;
 			packageReferences = (
-				B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */,
+				B11000000000000000000001 /* XCLocalSwiftPackageReference "../.." */,
 			);
 			productRefGroup = B40000000000000000000002 /* Products */;
 			projectDirPath = "";
@@ -277,31 +277,31 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
-		B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */ = {
+		B11000000000000000000001 /* XCLocalSwiftPackageReference "../.." */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = ../../swift/GSVKit;
+			relativePath = ../..;
 		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
 		B12000000000000000000001 /* GSVKit */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */;
+			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../.." */;
 			productName = GSVKit;
 		};
 		B12000000000000000000002 /* GSVBackendCoreML */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */;
+			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../.." */;
 			productName = GSVBackendCoreML;
 		};
 		B12000000000000000000003 /* GSVFamilyVITS */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */;
+			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../.." */;
 			productName = GSVFamilyVITS;
 		};
 		B12000000000000000000004 /* GSVFrontendJA */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../../swift/GSVKit" */;
+			package = B11000000000000000000001 /* XCLocalSwiftPackageReference "../.." */;
 			productName = GSVFrontendJA;
 		};
 /* End XCSwiftPackageProductDependency section */

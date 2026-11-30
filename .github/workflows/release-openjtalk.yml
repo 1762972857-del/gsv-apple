@@ -1,0 +1,154 @@
+name: Release OpenJTalk XCFramework
+
+on:
+  push:
+    tags:
+      - "openjtalk-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. openjtalk-v1.11.1-r1)"
+        required: true
+        default: "openjtalk-v1.11.1-r1"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish OpenJTalk.xcframework
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print macOS and Xcode versions
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Build OpenJTalk.xcframework
+        run: ./tools/build_openjtalk.sh --output-dir "${RUNNER_TEMP}/openjtalk-out"
+
+      - name: Verify XCFramework structure and slices
+        run: |
+          set -euo pipefail
+          XCF="${RUNNER_TEMP}/openjtalk-out/OpenJTalk.xcframework"
+          test -f "${XCF}/Info.plist"
+          for slice in macos-arm64 ios-arm64 ios-arm64-simulator; do
+            test -d "${XCF}/${slice}"
+            test -f "${XCF}/${slice}/libCOpenJTalk.a"
+            test -f "${XCF}/${slice}/Headers/COpenJTalk.h"
+            test -f "${XCF}/${slice}/Headers/module.modulemap"
+          done
+          ls -la "${XCF}"
+
+      - name: Package clean ZIP archive
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/openjtalk-out"
+          rm -f OpenJTalk.xcframework.zip
+          ditto -c -k --norsrc --keepParent OpenJTalk.xcframework OpenJTalk.xcframework.zip
+          listing="$(unzip -Z1 OpenJTalk.xcframework.zip)"
+          if printf '%s\n' "${listing}" | grep -q '__MACOSX'; then
+            echo "error: OpenJTalk.xcframework.zip contains __MACOSX metadata" >&2
+            exit 1
+          fi
+          if printf '%s\n' "${listing}" | grep -qv '^OpenJTalk\.xcframework/'; then
+            echo "error: OpenJTalk.xcframework.zip contains unexpected top-level entries" >&2
+            printf '%s\n' "${listing}" >&2
+            exit 1
+          fi
+          unzip -l OpenJTalk.xcframework.zip
+
+      - name: Compute SwiftPM checksum and summary
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/openjtalk-out"
+          CHECKSUM="$(swift package compute-checksum OpenJTalk.xcframework.zip)"
+          printf '%s  OpenJTalk.xcframework.zip\n' "${CHECKSUM}" > OpenJTalk.xcframework.zip.sha256
+          echo "CHECKSUM=${CHECKSUM}" >> "${GITHUB_ENV}"
+          {
+            echo "## OpenJTalk.xcframework Build Summary"
+            echo ""
+            echo "- **SwiftPM Checksum (SHA-256)**: \`${CHECKSUM}\`"
+            echo "- **Archive**: \`OpenJTalk.xcframework.zip\`"
+            echo ""
+            echo "### Slices"
+            echo '```text'
+            ls -la "${RUNNER_TEMP}/openjtalk-out/OpenJTalk.xcframework"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+          cat OpenJTalk.xcframework.zip.sha256
+
+      - name: Assemble OPENJTALK-LICENSES.txt
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/openjtalk-out/OPENJTALK-LICENSES.txt"
+          SRC="${RUNNER_TEMP}/openjtalk-out/open_jtalk-src"
+          {
+            echo "gsv-apple OpenJTalk.xcframework License Bundle"
+            echo "=============================================="
+            echo ""
+            if [ -f NOTICE ]; then
+              echo "----- gsv-apple NOTICE -----"
+              cat NOTICE
+              echo ""
+            fi
+            for rel in \
+              COPYING \
+              LICENSE \
+              src/COPYING \
+              src/mecab/COPYING \
+              src/mecab/BSD \
+              src/mecab-naist-jdic/COPYING
+            do
+              if [ -f "${SRC}/${rel}" ]; then
+                echo "----- upstream r9y9/open_jtalk: ${rel} -----"
+                cat "${SRC}/${rel}"
+                echo ""
+              fi
+            done
+          } > "${OUT}"
+          test -s "${OUT}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [ -z "${TAG}" ]; then
+            echo "error: unable to resolve release tag" >&2
+            exit 1
+          fi
+          OUT_DIR="${RUNNER_TEMP}/openjtalk-out"
+          NOTES=$(cat <<EOF
+          Prebuilt \`OpenJTalk.xcframework\` for \`GSVKit\` (\`GSVFrontendJA\`).
+
+          - **Slices**: \`macos-arm64\`, \`ios-arm64\`, \`ios-arm64-simulator\`
+          - **SwiftPM Checksum (SHA-256)**: \`${CHECKSUM}\`
+          - **Upstream**: \`r9y9/open_jtalk\` pinned commit \`462fc38e7520aa89e4d32b2611749208528c901e\`
+          - **Licenses**: See attached \`OPENJTALK-LICENSES.txt\` (OpenJTalk / MeCab / naist-jdic / hts_engine BSD terms).
+          EOF
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "${OUT_DIR}/OpenJTalk.xcframework.zip" \
+              "${OUT_DIR}/OpenJTalk.xcframework.zip.sha256" \
+              "${OUT_DIR}/OPENJTALK-LICENSES.txt" \
+              --clobber
+            gh release edit "${TAG}" \
+              --title "OpenJTalk XCFramework (${TAG})" \
+              --notes "${NOTES}"
+          else
+            gh release create "${TAG}" \
+              "${OUT_DIR}/OpenJTalk.xcframework.zip" \
+              "${OUT_DIR}/OpenJTalk.xcframework.zip.sha256" \
+              "${OUT_DIR}/OPENJTALK-LICENSES.txt" \
+              --target "${GITHUB_SHA}" \
+              --title "OpenJTalk XCFramework (${TAG})" \
+              --notes "${NOTES}"
+          fi

@@ -4,7 +4,7 @@ import PackageDescription
 
 let packageDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let openJTalkInfoPlistPath = packageDirectory
-    .appendingPathComponent("Vendor/OpenJTalk.xcframework/Info.plist")
+    .appendingPathComponent("swift/GSVKit/Vendor/OpenJTalk.xcframework/Info.plist")
     .path
 let hasOpenJTalk = FileManager.default.fileExists(atPath: openJTalkInfoPlistPath)
 
@@ -22,6 +22,7 @@ var packageTargets: [Target] = [
     .target(
         name: "GSVRuntime",
         dependencies: [],
+        path: "swift/GSVKit/Sources/GSVRuntime",
         swiftSettings: [
             .swiftLanguageMode(.v6),
         ]
@@ -29,6 +30,7 @@ var packageTargets: [Target] = [
     .target(
         name: "GSVAudio",
         dependencies: ["GSVRuntime"],
+        path: "swift/GSVKit/Sources/GSVAudio",
         swiftSettings: [
             .swiftLanguageMode(.v6),
         ]
@@ -36,6 +38,7 @@ var packageTargets: [Target] = [
     .target(
         name: "GSVKit",
         dependencies: ["GSVRuntime", "GSVAudio"],
+        path: "swift/GSVKit/Sources/GSVKit",
         swiftSettings: [
             .swiftLanguageMode(.v6),
         ]
@@ -43,6 +46,7 @@ var packageTargets: [Target] = [
     .target(
         name: "GSVTestSupport",
         dependencies: ["GSVRuntime", "GSVAudio"],
+        path: "swift/GSVKit/Sources/GSVTestSupport",
         swiftSettings: [
             .swiftLanguageMode(.v6),
         ]
@@ -50,6 +54,7 @@ var packageTargets: [Target] = [
     .target(
         name: "GSVBackendCoreML",
         dependencies: ["GSVRuntime"],
+        path: "swift/GSVKit/Sources/GSVBackendCoreML",
         swiftSettings: [
             .swiftLanguageMode(.v6),
         ]
@@ -57,6 +62,7 @@ var packageTargets: [Target] = [
     .target(
         name: "GSVFamilyVITS",
         dependencies: ["GSVRuntime"],
+        path: "swift/GSVKit/Sources/GSVFamilyVITS",
         swiftSettings: [
             .swiftLanguageMode(.v6),
         ]
@@ -64,12 +70,14 @@ var packageTargets: [Target] = [
     .target(
         name: "GSVFrontendJA",
         dependencies: frontendJADependencies,
+        path: "swift/GSVKit/Sources/GSVFrontendJA",
         swiftSettings: frontendJASwiftSettings,
         linkerSettings: frontendJALinkerSettings
     ),
     .testTarget(
         name: "GSVKitTests",
         dependencies: ["GSVRuntime", "GSVAudio", "GSVKit", "GSVTestSupport"],
+        path: "swift/GSVKit/Tests/GSVKitTests",
         swiftSettings: [
             .swiftLanguageMode(.v6),
         ]
@@ -77,6 +85,7 @@ var packageTargets: [Target] = [
     .testTarget(
         name: "GSVBackendCoreMLTests",
         dependencies: ["GSVBackendCoreML", "GSVRuntime", "GSVTestSupport"],
+        path: "swift/GSVKit/Tests/GSVBackendCoreMLTests",
         swiftSettings: [
             .swiftLanguageMode(.v6),
         ]
@@ -84,6 +93,7 @@ var packageTargets: [Target] = [
     .testTarget(
         name: "GSVFamilyVITSTests",
         dependencies: ["GSVFamilyVITS", "GSVBackendCoreML", "GSVRuntime", "GSVAudio", "GSVTestSupport"],
+        path: "swift/GSVKit/Tests/GSVFamilyVITSTests",
         swiftSettings: [
             .swiftLanguageMode(.v6),
         ]
@@ -91,6 +101,7 @@ var packageTargets: [Target] = [
     .testTarget(
         name: "GSVFrontendJATests",
         dependencies: ["GSVFrontendJA", "GSVRuntime"],
+        path: "swift/GSVKit/Tests/GSVFrontendJATests",
         swiftSettings: frontendJASwiftSettings
     ),
 ]
@@ -99,7 +110,7 @@ if hasOpenJTalk {
     packageTargets.append(
         .binaryTarget(
             name: "COpenJTalk",
-            path: "Vendor/OpenJTalk.xcframework"
+            path: "swift/GSVKit/Vendor/OpenJTalk.xcframework"
         )
     )
 }
