@@ -14,31 +14,35 @@ This app contains **zero** model weights, voice prompts, dictionaries, or prebui
 
 ## Setup & Running on iPhone
 
-1. **Build and link native OpenJTalk (`OpenJTalk.xcframework`) BEFORE opening Xcode** from the repository root:
-
-   ```bash
-   ./tools/build_openjtalk.sh --install-link --fetch-dict
-   ```
-
-   This builds `OpenJTalk.xcframework` into an out-of-repo cache directory, symlinks it into gitignored `swift/GSVKit/Vendor/OpenJTalk.xcframework` (detected by `Package.swift`), clears stale SwiftPM manifest cache entries for `GSVKit`, and downloads + SHA-256 verifies `open_jtalk_dic_utf_8-1.11`. Run `./tools/build_openjtalk.sh --unlink` at any time to remove the local symlink and clear the cached manifest entry.
-
-2. **Open the Xcode project** (after Step 1 finishes):
+1. **Open the Xcode project** directly from the repository root:
 
    ```bash
    open examples/GSVDemoApp/GSVDemoApp.xcodeproj
    ```
 
-3. **Configure signing**:
+   SwiftPM automatically downloads and SHA-256 verifies the prebuilt `OpenJTalk.xcframework` from GitHub Releases—no local C/C++ build is required.
+
+2. **Configure signing**:
    - Select the `GSVDemoApp` target -> **Signing & Capabilities**.
    - Pick your Apple ID / Personal Team and set a unique Bundle Identifier if needed.
 
-4. **Build and run on a physical iPhone** (iOS 18.0+).
+3. **Build and run on a physical iPhone** (iOS 18.0+).
 
-5. **Transfer a `.gsvbundle` and dictionary to the iPhone**:
-   - Export a `.gsvbundle` outside this repository using the `gsv-apple` exporter.
+4. **Transfer a `.gsvbundle` and dictionary to the iPhone**:
+   - Export a `.gsvbundle` outside this repository using the `gsv-apple` exporter (run `./tools/build_openjtalk.sh --fetch-dict --skip-build` first on Mac if you have not yet cached `open_jtalk_dic_utf_8-1.11`).
    - Ensure `open_jtalk_dic_utf_8-1.11` (and optional `user.dict`) is placed inside `<bundle>.gsvbundle/frontend/`, `<bundle>.gsvbundle/`, or the app's **Files -> On My iPhone -> GSV Demo** folder.
    - AirDrop the `.gsvbundle` folder to the iPhone and save it to **Files -> On My iPhone -> GSV Demo** (auto-discovered on launch), or tap the folder icon in the top-right corner to pick any `.gsvbundle` directory via the Files picker.
 
+## Optional: Local Source-Build Override for `OpenJTalk.xcframework`
+
+If you want to build `OpenJTalk.xcframework` locally from source (for offline work or modifying the C/C++ bridge), run from the repository root before opening Xcode:
+
+```bash
+./tools/build_openjtalk.sh --install-link --fetch-dict
+```
+
+This builds `OpenJTalk.xcframework` into an out-of-repo cache directory, symlinks it into gitignored `swift/GSVKit/Vendor/OpenJTalk.xcframework` (automatically preferred by root `Package.swift`), and clears stale SwiftPM manifest cache entries for `GSVKit`. Run `./tools/build_openjtalk.sh --unlink` at any time to remove the local symlink and return to the default GitHub Release binary target.
+
 ## Troubleshooting
 
-- **"Native OpenJTalk Not Built" after running `--install-link`**: Xcode's **File -> Packages -> Reset Package Caches** does **not** clear SwiftPM's `~/Library/Caches/org.swift.swiftpm/manifests/manifest.db` or Xcode's in-memory package graph. If Xcode was already open before `--install-link`, quit Xcode completely (`Cmd+Q`), re-run `./tools/build_openjtalk.sh --install-link --skip-build` (or delete `~/Library/Caches/org.swift.swiftpm/manifests`), reopen `GSVDemoApp.xcodeproj`, and run a clean build (`Shift+Cmd+K`).
+- **Switching between remote and local `OpenJTalk.xcframework` while Xcode is open**: Xcode's **File -> Packages -> Reset Package Caches** does **not** clear SwiftPM's `~/Library/Caches/org.swift.swiftpm/manifests/manifest.db` or Xcode's in-memory package graph. Quit Xcode completely (`Cmd+Q`), re-run `./tools/build_openjtalk.sh --install-link --skip-build` (or `--unlink`), reopen `GSVDemoApp.xcodeproj`, and run a clean build (`Shift+Cmd+K`).

@@ -1,64 +1,81 @@
+English | [简体中文](README.zh-CN.md)
+
 # gsv-apple
 
-把你自己训练的 **GPT-SoVITS** 声音移植到 **Apple 芯片（Mac / iPhone）上离线运行**的开源工具链和 Swift 运行时 SDK。设计目标是**极致的执行效率**：低首包延迟、低内存、在 iPhone 内存压力下不被系统杀掉。
+An open-source toolchain and Swift 6 runtime SDK (`GSVKit`) for porting user-trained **GPT-SoVITS** voices to run **offline on Apple Silicon (Mac / iPhone)**. Built around **execution efficiency first**: low time-to-first-audio (TTFA), tight physical memory footprint, and Jetsam survival under iOS memory pressure.
 
 > [!NOTE]
-> 当前状态：**M0 合同、M1 导出工厂（`gsv-vits` + `coreml`）、M2 运行时基线、M3 Swift 端到端链路与 `gsv-apple` CLI（含盲听 A/B 实验框架）及 iPhone `GSVDemoApp` 已落地**。`gsv-apple` 支持单/多音色导出、OpenJTalk 词典校验与自动打包、双进程数值质检、无重编译二次封装以及可复现盲听 A/B；Studio 本地 WebUI 与 M4（`coreai` / `gsv-cfm`）持续推进中。
+> Current status (`v0.1.0`): **M0 contract, M1 export factory (`gsv-vits` + `coreml`), M2 runtime base, M3 end-to-end Swift pipeline, `gsv-apple` CLI (including reproducible blind A/B testing), and the iPhone `GSVDemoApp` are landed**. `gsv-apple` supports single- and multi-voice export, SHA-256 verified OpenJTalk dictionary bundling, dual-process numeric verification, recompile-free repackaging, and blind A/B review. Root `Package.swift` supports one-click SwiftPM installation with automatic SHA-256 verified `OpenJTalk.xcframework` downloads from GitHub Releases; local Studio WebUI and M4 (`coreai` / `gsv-cfm`) are in progress.
 
-## 组成
+## Architecture Overview
 
-| 部分 | 运行在哪里 | 做什么 |
+| Component | Runs On | Responsibility |
 | --- | --- | --- |
-| **导出工厂与 CLI**（Python `gsv-apple`） | Mac | 读取 `.ckpt` / `.pth`，按导出策略转换成 Core ML 模型，执行"程序尺子（双进程数值核对）+ 耳朵尺子（盲听 A/B）"双重质检 |
-| **VoiceBundle**（`bundle_manifest.json`） | 你的磁盘（**永远不进本仓库**） | 工厂与运行时之间唯一的合同，见 [schemas/voicebundle-1.schema.json](schemas/voicebundle-1.schema.json) |
-| **运行时 SDK**（Swift `GSVKit`） | iPhone / Mac | 文本 → 音素 → 声音，边算边播；硬件调度与内存回收内置 |
-| **示例 App**（`examples/GSVDemoApp`） | iPhone（iOS 18+） | 零权重独立验证宿主 App，直接加载你导出的 `.gsvbundle` 离线发声 |
+| **Export Factory & CLI** (Python `gsv-apple`) | Mac | Reads `.ckpt` / `.pth`, compiles Core ML models per export policy, and runs two-ruler validation (dual-process numeric parity + blind A/B ear review) |
+| **VoiceBundle** (`bundle_manifest.json`) | Local disk (**never enters this repo**) | Single contract between factory and runtime; see [schemas/voicebundle-1.schema.json](schemas/voicebundle-1.schema.json) |
+| **Runtime SDK** (Swift `GSVKit`) | iPhone / Mac | Text → phonemes → streaming PCM audio with built-in hardware scheduling and memory reclamation |
+| **Sample App** (`examples/GSVDemoApp`) | iPhone (iOS 18+) | Zero-weight standalone verification harness that loads your exported `.gsvbundle` offline |
 
-扩展方向：
+Pluggable extension axes:
 
-- **模型家族**：`gsv-vits`（v1 / v2 / v2Pro / v2ProPlus，已支持）、`gsv-cfm`（v3 / v4，计划中）
-- **苹果后端**：`coreml`（iOS 18+，已支持）、`coreai`（iOS 27+，实验）
-- **语言前端**：`ja-openjtalk`（已支持），其他语言后续加入
-- **导出策略**：分桶、精度、滑窗、计算单元和内存策略都是配置项，见 [policies/presets/](policies/presets/)
+- **Model families**: `gsv-vits` (v1 / v2 / v2Pro / v2ProPlus, supported), `gsv-cfm` (v3 / v4, planned)
+- **Apple backends**: `coreml` (iOS 18+, supported), `coreai` (iOS 27+, experimental)
+- **Language frontends**: `ja-openjtalk` (supported), additional languages planned
+- **Export policies**: bucketing, precision, vocoder windowing, compute units, and memory budgets are declarative YAML presets under [policies/presets/](policies/presets/)
 
-## 快速开始（Quickstart）
+## Installing `GSVKit` (Swift Package Manager)
 
-### 1. 环境准备（Scheme 1：独立 `.venv` + 上游固定 commit）
+Add `gsv-apple` to your `Package.swift` (iOS 18+ / macOS 15+, Swift 6.0+):
 
-在仓库外或仓库内创建独立的 Python 3.11+ 虚拟环境并安装 `gsv-apple`（仓库始终保持零权重，所有导出产物与上游缓存均落在仓库外部）：
+```swift
+dependencies: [
+    .package(url: "https://github.com/1762972857-del/gsv-apple.git", from: "0.1.0")
+]
+```
+
+Or in Xcode, choose **File → Add Package Dependencies…**, enter `https://github.com/1762972857-del/gsv-apple.git`, and select the products you need (`GSVKit`, `GSVBackendCoreML`, `GSVFamilyVITS`, `GSVFrontendJA`).
+
+- **Works out of the box**: SwiftPM automatically downloads and SHA-256 verifies the prebuilt `OpenJTalk.xcframework` (`macos-arm64`, `ios-arm64`, `ios-arm64-simulator`) from GitHub Releases — no local C/C++ build required.
+- **Optional local source override**: To build and link `OpenJTalk.xcframework` locally from source instead, run `./tools/build_openjtalk.sh --install-link` (`Package.swift` automatically prefers `swift/GSVKit/Vendor/OpenJTalk.xcframework` when present; run `./tools/build_openjtalk.sh --unlink` to switch back to the remote Release binary).
+
+## Quickstart (Mac Export & Verification)
+
+### 1. Environment Setup (Isolated `.venv` + Pinned Upstream Commit)
+
+Create an isolated Python 3.11+ virtual environment and install `gsv-apple` (all exported bundles and upstream caches live outside the git repository):
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ./python
-# 如需在 Mac 上执行真实权重导出与日语 G2P，请在同一 .venv 中安装 PyTorch、coremltools 与 pyopenjtalk
+# For real checkpoint export and Japanese G2P on Mac, install PyTorch, coremltools, and pyopenjtalk in the same .venv
 ```
 
-- **上游 GPT-SoVITS 代码**：支持通过 `--upstream-dir /path/to/GPT-SoVITS` 复用本机已有的只读检出，或在未传 `--upstream-dir` 时由导出器自动拉取固定 commit 到仓库外缓存目录（`~/Library/Application Support/gsv-apple/`，可通过 `GSV_CACHE_DIR` / `GSV_OUTPUT_ROOT` 覆盖）。
-- **日语 OpenJTalk 词典与原生库**：一键构建 `OpenJTalk.xcframework` 并下载/校验 `open_jtalk_dic_utf_8-1.11`（导出器会自动发现该默认词典目录）：
+- **Upstream GPT-SoVITS source**: Pass `--upstream-dir /path/to/GPT-SoVITS` to reuse a local read-only checkout, or omit it to let the exporter fetch the pinned commit automatically into an out-of-repo cache (`~/Library/Application Support/gsv-apple/`, overridable via `GSV_CACHE_DIR` / `GSV_OUTPUT_ROOT`).
+- **Japanese OpenJTalk dictionary (for Mac exports)**: Download and SHA-256 verify `open_jtalk_dic_utf_8-1.11` (auto-discovered by `gsv-apple export`, no XCFramework build needed):
 
 ```bash
-./tools/build_openjtalk.sh --install-link --fetch-dict
+./tools/build_openjtalk.sh --fetch-dict --skip-build
 ```
 
-### 2. `gsv-apple` CLI 常用命令
+### 2. Common `gsv-apple` CLI Commands
 
-所有输出路径均受 **L4 零权重防火墙**保护，必须位于本 Git 仓库之外（默认输出到 `~/Library/Application Support/gsv-apple/`，所有子命令均支持 `--json`）：
+Every output path is protected by the **L4 zero-weight firewall** and must reside outside any git worktree (defaults to `~/Library/Application Support/gsv-apple/`; all subcommands support `--json`):
 
 ```bash
-# 1) 只读检查权重结构、采样率与声码器感受野
+# 1) Read-only checkpoint inspection (architecture, sample rate, vocoder receptive field)
 gsv-apple inspect \
   --gpt /path/to/gpt.ckpt \
   --sovits /path/to/sovits.pth \
   --upstream-dir /path/to/GPT-SoVITS
 
-# 2) 规划分桶、滑窗与内存估算（支持预设名或自定义 YAML，可用 --set 覆盖任意策略维度）
+# 2) Plan buckets, vocoder windowing, and memory estimates (preset name or YAML + --set overrides)
 gsv-apple plan \
   --policy balanced_dialogue \
   --set buckets.acoustic=96,128,192,256 \
   --corpus /path/to/dialogue.txt
 
-# 3) 导出并执行双进程数值校验（单音色，自动打包已校验的 OpenJTalk 词典；ear_review 始终保持 pending）
+# 3) Export and run dual-process numeric parity (auto-bundles verified OpenJTalk dict; ear_review stays pending)
 gsv-apple export \
   --gpt /path/to/gpt.ckpt \
   --sovits /path/to/sovits.pth \
@@ -68,26 +85,26 @@ gsv-apple export \
   --ref-text "こんにちは。テスト音声です。" \
   --out ~/Library/Application\ Support/gsv-apple/bundles/my-voice-v1.gsvbundle
 
-#    多音色导出可重复传入 --voice name=wav_path::ref_text[::lang] 或 --voices-json voices.json；
-#    如需自定义词典可附加 --user-dict /path/to/user.dict，跳过默认词典可传 --no-dict
+#    For multi-voice bundles, pass repeated --voice name=wav_path::ref_text[::lang] or --voices-json voices.json;
+#    attach a custom dictionary with --user-dict /path/to/user.dict or skip the default dictionary with --no-dict
 
-# 4) 校验装箱单合同、目录/文件 SHA-256 与 Core ML MIL 不变量（传 --gpt/--sovits 可附加双进程数值比对）
+# 4) Verify manifest contract, SHA-256 digests, and Core ML MIL invariants (add --gpt/--sovits for numeric parity)
 gsv-apple verify ~/Library/Application\ Support/gsv-apple/bundles/my-voice-v1.gsvbundle
 
-# 5) 免重编译二次封装：增删音色、更新词典或切换内存策略（如 low_memory_iphone）
+# 5) Recompile-free repackaging: add/remove voices, update dictionaries, or switch memory policy (e.g. low_memory_iphone)
 gsv-apple bundle ~/Library/Application\ Support/gsv-apple/bundles/my-voice-v1.gsvbundle \
   --out ~/Library/Application\ Support/gsv-apple/bundles/my-voice-lowmem.gsvbundle \
   --memory-policy low_memory_iphone \
   --user-dict /path/to/user.dict
 ```
 
-### 3. 可复现盲听 A/B（`gsv-apple ab`）
+### 3. Reproducible Blind A/B Review (`gsv-apple ab`)
 
-两把尺子严格分离：只有程序尺子通过（`numeric.status == "pass"`）且完成盲听揭晓后，带上显式 `--confirm` 才允许写入 `ear_review = "approved"`：
+Numeric parity and ear review are strictly separated: `ear_review = "approved"` can only be written after numeric checks pass (`numeric.status == "pass"`), blind listening is revealed, and the user passes explicit `--confirm`:
 
 ```bash
-# 1) 生成盲听会话（--synthesize 在独立 apple_runtime 进程用固定种子合成双侧 WAV；
-#    也可改用 --baseline-audio-dir / --candidate-audio-dir 导入已渲染音频）
+# 1) Create a blind session (--synthesize renders both bundles in an isolated apple_runtime process with a fixed seed;
+#    or import pre-rendered audio via --baseline-audio-dir / --candidate-audio-dir)
 gsv-apple ab create \
   --baseline ~/Library/Application\ Support/gsv-apple/bundles/base.gsvbundle \
   --candidate ~/Library/Application\ Support/gsv-apple/bundles/cand.gsvbundle \
@@ -95,58 +112,57 @@ gsv-apple ab create \
   --seed 42 \
   --session-id round-01
 
-# 2) 先听 <session>/blind/<case_id>_{A,B}.wav，逐条或批量打标（支持 A / B / tie，此时不泄露映射）
+# 2) Listen to <session>/blind/<case_id>_{A,B}.wav and record blind preferences (A / B / tie; mapping stays hidden)
 gsv-apple ab label \
   --session ~/Library/Application\ Support/gsv-apple/ab-sessions/round-01 \
-  --case T1 --preference tie --notes "齿音和停顿基本无差别"
+  --case T1 --preference tie --notes "Sibilants and pauses sound equivalent"
 
-# 3) 全部打标后揭晓映射、6 维策略差异、体积变化、冷暖首包/RTF/内存（缺失的真机指标显式标为 unmeasured）
+# 3) Reveal mapping, 6-axis policy diff, bundle size delta, and TTFA/RTF/memory (missing device metrics stay unmeasured)
 gsv-apple ab reveal \
   --session ~/Library/Application\ Support/gsv-apple/ab-sessions/round-01
 
-# 4) 显式确认决定（--update-candidate-manifest 同步写回候选 bundle_manifest.json 并重新校验）
+# 4) Record explicit decision (--update-candidate-manifest writes back and re-validates bundle_manifest.json)
 gsv-apple ab decide \
   --session ~/Library/Application\ Support/gsv-apple/ab-sessions/round-01 \
   --decision approve \
   --confirm \
-  --notes "盲听持平但低内存与体积更优" \
+  --notes "Blind tie with lower memory footprint and smaller bundle" \
   --update-candidate-manifest
 ```
 
-### 4. 在 iPhone 上运行 `GSVDemoApp`
+### 4. Running `GSVDemoApp` on iPhone
 
-1. **先链接原生 OpenJTalk，再打开 Xcode**：
+1. Open the Xcode project directly (SwiftPM automatically fetches and verifies `OpenJTalk.xcframework`):
    ```bash
-   ./tools/build_openjtalk.sh --install-link --fetch-dict
    open examples/GSVDemoApp/GSVDemoApp.xcodeproj
    ```
-   若打开 Xcode 前尚未执行 `--install-link`，或曾看到 `Native OpenJTalk Not Built` 提示，请先彻底退出 Xcode（`Cmd+Q`），重新运行 `./tools/build_openjtalk.sh --install-link --skip-build` 清理 SwiftPM manifest 缓存后再重新打开并 Clean Build（`Shift+Cmd+K`）。
-2. 在 Xcode 中配置个人签名后真机运行，将导出的 `.gsvbundle`（已自动包含 `frontend/open_jtalk_dic_utf_8-1.11/`）通过 AirDrop 或「文件」放入 **我的 iPhone → GSV Demo** 目录即可离线试听。详细步骤见 [examples/GSVDemoApp/README.md](examples/GSVDemoApp/README.md)。
+2. Select your Apple ID / Personal Team under **Signing & Capabilities** (adjusting the Bundle Identifier if needed), then build and run on a physical iPhone (iOS 18.0+).
+3. AirDrop or copy your exported `.gsvbundle` (which already includes `frontend/open_jtalk_dic_utf_8-1.11/`) into **Files → On My iPhone → GSV Demo** to test offline synthesis. See [examples/GSVDemoApp/README.md](examples/GSVDemoApp/README.md) for full instructions and optional local source-build overrides.
 
-## 已知问题（Known Issues, v0.1.0）
+## Known Issues (v0.1.0)
 
-- 单段长文本中出现句中终结标点（如 `。`）时，上游默认 `repetition_penalty` 可能导致偶发提前结束；`top_p < 1.0` 的采样顺序尚未与上游对齐。
-- `StreamingSynthesizerCoordinator` 回调未区分同一 `utteranceID` 的不同代次，`.drainingTail` 期间引擎恢复不通知取消。详情与发版后计划见 [docs/architecture.md](docs/architecture.md) 第 11 节第 9–10 条。
+- In single-segment long text containing mid-utterance sentence-final punctuation (such as `。`), the upstream default `repetition_penalty` can occasionally trigger premature EOS; `top_p < 1.0` sampling order is not yet aligned with upstream.
+- `StreamingSynthesizerCoordinator` callbacks do not distinguish generations of the same `utteranceID`, and engine recovery during `.drainingTail` does not signal cancellation. See [docs/architecture.md](docs/architecture.md) §11.9–§11.10 for details and post-release plans.
 
-## 先读这两份
+## Documentation
 
-1. [docs/architecture.md](docs/architecture.md)：架构蓝图（中文）。讲清"不可动的基线"和"可插拔的插件与配置"的边界，以及硬件调度、内存回收与本地调优盲听工作台的设计。
-2. [AGENTS.md](AGENTS.md)：贡献者和 AI 编程助手必须遵守的规则（英文）。
+1. [docs/architecture.md](docs/architecture.md): Architecture blueprint (Chinese) covering the immutable base vs. pluggable extension boundary, hardware scheduling, memory reclamation, and blind A/B workflow design.
+2. [AGENTS.md](AGENTS.md): Binding contributor and coding-agent engineering rules (English).
 
-## 可选的外部集成（不属于本项目）
+## Out-of-Scope Host Integrations
 
-GSVKit 只负责"把文字变成声音并播放出来"。宿主 App 可以通过 `AudioStreamPlayer` 的 `onPCMChunkScheduled` 回调拿到每个即将播放的 PCM 块（带采样率和样本位置），在自己的工程里实现：
+`GSVKit` focuses solely on converting text to streaming audio playback. Host apps can observe every scheduled PCM chunk (with sample rate and sample position) via `AudioStreamPlayer.onPCMChunkScheduled` to build:
 
-- 波形或频谱可视化；
-- 根据音量包络驱动的口型动画（例如 Live2D 等 2D/3D 角色）；
-- 情绪或表情路由：把自己的业务标签映射到装箱单里的某个声音提示（`voices`）。
+- waveform or spectrum visualizations;
+- amplitude-driven lip sync (e.g., Live2D or 3D avatars);
+- emotion / expression routing mapped to manifest `voices`.
 
-这些功能、相关代码和素材**都不会进入本仓库**。
+Such host-app features, UI, and character assets are intentionally kept out of this repository.
 
-## 零权重承诺
+## Zero-Weight Commitment
 
-本仓库**永远不包含**模型权重、编译后的模型、参考音频或特征、词典，以及任何角色或场景素材。我们用五层防护来保证：`.gitignore`、提交前扫描、CI 扫描、导出器拒绝在仓库内输出、测试只用现场生成的随机小权重。详见 [docs/architecture.md](docs/architecture.md) 第 8 节。
+This repository **never** contains model weights, compiled Apple models, reference audio or features, dictionaries, or character/scene assets. Five defense layers enforce this: `.gitignore`, local pre-commit scanning (`tools/guard/scan.py`), CI tree + full-history scanning, exporter L4 worktree refusal, and synthetic-weight tests. See [docs/architecture.md](docs/architecture.md) §8.
 
-## 许可证
+## License
 
-本项目采用 MIT 许可证，详见 [LICENSE](LICENSE)。第三方组件（OpenJTalk、naist-jdic、MeCab、hts_engine API）的许可声明与上游边界说明见 [NOTICE](NOTICE)。
+Licensed under the MIT License; see [LICENSE](LICENSE). Third-party license notices (OpenJTalk, naist-jdic, MeCab, hts_engine API) and upstream boundaries are documented in [NOTICE](NOTICE).

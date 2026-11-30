@@ -508,10 +508,12 @@ class ContractValidationTest(unittest.TestCase):
         with self.assertRaises(OutputPathFirewallError):
             ensure_output_outside_git_worktree(REPO_ROOT / "outputs" / "MyVoice.gsvbundle")
 
-        with self.assertRaises(OutputPathFirewallError):
-            ensure_output_outside_git_worktree(REPO_ROOT.parent / "MyVoice.gsvbundle")
-
         with tempfile.TemporaryDirectory(prefix="gsv_l4_ok_") as tmp:
+            other_repo = pathlib.Path(tmp) / "other_git_repo"
+            (other_repo / ".git").mkdir(parents=True)
+            with self.assertRaises(OutputPathFirewallError):
+                ensure_output_outside_git_worktree(other_repo / "sub" / "MyVoice.gsvbundle")
+
             safe = ensure_output_outside_git_worktree(pathlib.Path(tmp) / "MyVoice.gsvbundle")
             self.assertTrue(safe.name == "MyVoice.gsvbundle")
 
