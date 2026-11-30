@@ -123,6 +123,11 @@ gsv-apple ab decide \
    若打开 Xcode 前尚未执行 `--install-link`，或曾看到 `Native OpenJTalk Not Built` 提示，请先彻底退出 Xcode（`Cmd+Q`），重新运行 `./tools/build_openjtalk.sh --install-link --skip-build` 清理 SwiftPM manifest 缓存后再重新打开并 Clean Build（`Shift+Cmd+K`）。
 2. 在 Xcode 中配置个人签名后真机运行，将导出的 `.gsvbundle`（已自动包含 `frontend/open_jtalk_dic_utf_8-1.11/`）通过 AirDrop 或「文件」放入 **我的 iPhone → GSV Demo** 目录即可离线试听。详细步骤见 [examples/GSVDemoApp/README.md](examples/GSVDemoApp/README.md)。
 
+## 已知问题（Known Issues, v0.1.0）
+
+- 单段长文本中出现句中终结标点（如 `。`）时，上游默认 `repetition_penalty` 可能导致偶发提前结束；`top_p < 1.0` 的采样顺序尚未与上游对齐。
+- `StreamingSynthesizerCoordinator` 回调未区分同一 `utteranceID` 的不同代次，`.drainingTail` 期间引擎恢复不通知取消。详情与发版后计划见 [docs/architecture.md](docs/architecture.md) 第 11 节第 9–10 条。
+
 ## 先读这两份
 
 1. [docs/architecture.md](docs/architecture.md)：架构蓝图（中文）。讲清"不可动的基线"和"可插拔的插件与配置"的边界，以及硬件调度、内存回收与本地调优盲听工作台的设计。

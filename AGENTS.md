@@ -46,28 +46,38 @@ and [schemas/export-policy-1.schema.json](schemas/export-policy-1.schema.json).
 
 ### 1.1 Verifier review discipline
 
-- Read the round's diff and relevant architecture sections first, then trace
-  from real entrypoints down to caller-observable outcomes. Inspect only paths
-  touched by the round and follow the round's working mode; in read-only
-  review, report findings and suggestions only.
-- Audit every modified path against three mandatory pillars:
-  1. **Lifecycle**: Who creates each resource, who holds references, and when
-     is it released? Trace normal completion, failure, cancellation, and
-     resource switching. If cached, verify whether any other object still
-     retains the same resource after cache eviction.
-  2. **Inputs & capacity**: Substitute concrete numbers into the actual
-     formulas used in code for normal, exact-limit, and over-limit cases.
-     Confirm boundary outcomes are recognizable to callers (re-segmenting,
-     explicit failure, or normal completion).
-  3. **Async & performance**: Map which queue executes what, where waits occur,
-     and what work continues after cancellation. For prewarm or parallelism,
-     trace pre-TTFA work across cold start, cache hit, and misprediction.
-     Attach measured data for performance claims; when based only on source
-     inspection, state potential impact and pending measurements.
-- Before sign-off, review once from the caller's perspective. Each finding must
-  include trigger condition, observable consequence, `file:line`, and minimal
-  fix suggestion. Explicitly separate what is source-verified, test-verified,
-  and pending physical-device verification.
+When reviewing backend changes, base every conclusion on the round's diff,
+the actual call paths, and externally observable behavior.
+
+1. **State the round's promise.** In one sentence: under which conditions,
+   which caller should observe which result. If compatibility or upstream
+   alignment is involved, name the compared version, the actual entrypoint,
+   and the applicable configuration.
+2. **Follow one real request to the end.** Read from the entrypoint to the
+   final return value, persisted result, or external side effect. Focus on
+   decisions that change the result, operation ordering, and state passed
+   across modules. Distinguish stages such as accepted, queued, executed, and
+   completed.
+3. **Pick the boundaries most likely to overturn the conclusion.** Based on
+   the round's changes, dig into the one or two most relevant:
+   - Data & algorithms: what happens exactly at the limit? With a non-default
+     configuration, is the operation order still equivalent?
+   - Concurrency & lifecycle: who holds the state? After cancellation,
+     timeout, or switching, can an old task still modify someone else's data?
+   - Storage & external calls: if the side effect happened but the success
+     response was lost, what does a retry do?
+   - Performance: which step does the user actually wait on? Where does the
+     measurement start and end? Are cold and warm conditions comparable?
+4. **Back conclusions with evidence.** Prefer a small input, event sequence,
+   or existing test that distinguishes a correct implementation from a wrong
+   one. When it can be run, record the actual observation; a read-only review
+   may work it out by hand and mark it as not yet run. A passing normal path
+   supports only that path. Performance gains require timing data.
+5. **Report by impact.** Each finding states the trigger condition,
+   user-visible consequence, source location, and minimal fix direction.
+   Separate confirmed defects from hypotheses pending verification. With no
+   substantive findings, state the review scope and the most important
+   unverified items.
 
 ## 2. Immutable Base vs Pluggable Extensions
 
