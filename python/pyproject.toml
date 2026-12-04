@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gsv-apple"
-version = "0.1.0"
+version = "0.1.1"
 description = "Mac export factory and contract toolkit for GPT-SoVITS on Apple Silicon."
 readme = "../README.md"
 requires-python = ">=3.11"
@@ -24,9 +24,9 @@ dev = [
 gsv-apple = "gsv_apple.cli.main:main"
 
 [project.urls]
-Homepage = "https://github.com/1762972857-del/gsv-apple"
-Repository = "https://github.com/1762972857-del/gsv-apple"
-Issues = "https://github.com/1762972857-del/gsv-apple/issues"
+Homepage = "https://github.com/Tina-KameHame/gsv-apple"
+Repository = "https://github.com/Tina-KameHame/gsv-apple"
+Issues = "https://github.com/Tina-KameHame/gsv-apple/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]

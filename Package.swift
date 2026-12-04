@@ -15,7 +15,7 @@ let openJTalkBinaryTarget: Target = useLocalOpenJTalk
     )
     : .binaryTarget(
         name: "COpenJTalk",
-        url: "https://github.com/1762972857-del/gsv-apple/releases/download/openjtalk-v1.11.1-r1/OpenJTalk.xcframework.zip",
+        url: "https://github.com/Tina-KameHame/gsv-apple/releases/download/openjtalk-v1.11.1-r1/OpenJTalk.xcframework.zip",
         checksum: "4d562d62232cafef8fadbebe81407a3aacc4cd26760c3a91c973b36eb51e3466"
     )
 

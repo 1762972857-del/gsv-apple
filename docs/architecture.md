@@ -1,6 +1,6 @@
 # gsv-apple 架构蓝图：让 GPT-SoVITS 声音在 Apple 芯片上跑到极致
 
-日期：2026-11-30 · 状态：**v0.1.0 准备中（M0 合同、M1 导出工厂、M2 运行时基线、M3 Swift 端到端链路、`gsv-apple` CLI + 盲听 A/B 及 iPhone `GSVDemoApp` 已落地）**（含 [ADR-0001](adr/0001-gsvaudio-host-session-and-pcm-stream.md) 与 [ADR-0002](adr/0002-gsvruntime-memory-lifecycle-singleflight-and-truncation.md)；Studio 本地 WebUI 与 M4 `coreai`/`gsv-cfm` 持续推进中）· 规则手册：[AGENTS.md](../AGENTS.md) · 项目简介：[README.md](../README.md)
+日期：2026-11-30 · 状态：**v0.1.1 已发布（M0 合同、M1 导出工厂、M2 运行时基线、M3 Swift 端到端链路、`gsv-apple` CLI + 盲听 A/B 及 iPhone `GSVDemoApp` 已落地）**（含 [ADR-0001](adr/0001-gsvaudio-host-session-and-pcm-stream.md) 与 [ADR-0002](adr/0002-gsvruntime-memory-lifecycle-singleflight-and-truncation.md)；Studio 本地 WebUI 与 M4 `coreai`/`gsv-cfm` 持续推进中）· 规则手册：[AGENTS.md](../AGENTS.md) · 项目简介：[README.md](../README.md)
 
 > [!IMPORTANT]
 > **设计立场：执行效率第一。** 所有架构决定都以 Apple 芯片上的**延迟、内存和能耗**为唯一裁判。我们不为了"代码更好懂"而牺牲运行效率；先把它做到最快、最省，再用这份文档把原理讲清楚。
